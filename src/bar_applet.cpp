@@ -432,7 +432,9 @@ class BarAppletWidget : public WayfireWidget
         }
 
         /* Refresh LCD brightness from the daemon's reported state
-         * (socket-only — there is no local hardware source). */
+         * (socket-only — there is no local hardware source).
+         * Request a fresh status so the cache is up to date. */
+        lcdstats_get_status_request();
         lcdstats_status_t st = lcdstats_get_status();
         if (st.lcd_brightness >= 0)
         {

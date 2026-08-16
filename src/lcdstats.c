@@ -188,9 +188,10 @@ static int recv_line(char *buf, size_t buf_size)
 {
     size_t offset = 0;
 
+    pthread_mutex_lock(&sock_mutex);
     while (offset < buf_size - 1) {
         char c;
-        ssize_t n = recv(sock_fd, &c, 1, MSG_DONTWAIT);
+        ssize_t n = (sock_fd >= 0) ? recv(sock_fd, &c, 1, MSG_DONTWAIT) : -1;
 
         if (n <= 0)
             break; /* No more data or error */
@@ -198,8 +199,9 @@ static int recv_line(char *buf, size_t buf_size)
         buf[offset++] = c;
 
         if (c == '\n')
-            return 0; /* Complete line */
+            break; /* Complete line */
     }
+    pthread_mutex_unlock(&sock_mutex);
 
     if (offset > 0 && buf[offset - 1] == '\n')
         return 0;
@@ -231,14 +233,20 @@ static void parse_status(const char *line)
 
 /*
  * On connect, the server sends a status JSON — read and parse it.
+ * The response may not have arrived yet, so retry briefly.
  */
 static void read_initial_status(void)
 {
     char buf[512];
 
-    /* Try to read one line — the status response */
-    if (recv_line(buf, sizeof(buf)) == 0)
-        parse_status(buf);
+    /* Wait for the status line (up to ~200 ms) */
+    for (int i = 0; i < 20; i++) {
+        if (recv_line(buf, sizeof(buf)) == 0) {
+            parse_status(buf);
+            break;
+        }
+        usleep(10000); /* 10 ms */
+    }
 
     /* Drain any remaining data in the buffer (server might send more) */
     while (recv_line(buf, sizeof(buf)) == 0)
@@ -514,12 +522,18 @@ int lcdstats_get_status_request(void)
     if (send_no_value("get_status") != 0)
         return -1;
 
-    /* Read the response (the server sends exactly one status line). */
+    /* Read the response (the server sends exactly one status line).
+     * Retry briefly in case the response has not arrived yet. */
     char buf[512];
-    if (recv_line(buf, sizeof(buf)) == 0)
-        parse_status(buf);
+    for (int i = 0; i < 20; i++) {
+        if (recv_line(buf, sizeof(buf)) == 0) {
+            parse_status(buf);
+            return 0;
+        }
+        usleep(10000); /* 10 ms */
+    }
 
-    return 0;
+    return -1;
 }
 
 lcdstats_status_t lcdstats_get_status(void)
