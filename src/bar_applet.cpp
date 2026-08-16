@@ -7,6 +7,7 @@
  */
 
 #include <gtk/gtk.h>
+#include <cairo.h>
 
 #include <gtkmm/hvbox.h>
 
@@ -38,10 +39,18 @@ class BarAppletWidget : public WayfireWidget
     GtkWidget     *panel_icon   = nullptr;   /* raw C GtkImage       */
     GtkWidget     *popup_window = nullptr;
     GtkWidget     *brightness_scale = nullptr;
+    GtkWidget     *lcd_scale = nullptr;      /* SPI LCD backlight    */
     GtkWidget     *volume_scale = nullptr;
+    GtkWidget     *view_button = nullptr;    /* single view-cycle    */
+    GtkWidget     *conn_dot = nullptr;       /* connection indicator */
+    GtkWidget     *conn_label = nullptr;     /* connection status text */
 
     int            last_brightness = -1;
+    int            last_lcd_brightness = -1;
     int            last_volume = -1;
+    int            current_view = -1;        /* -1 = unknown        */
+    int            view_count = 2;           /* known view count     */
+    int            connected = 0;            /* 1 if socket is up    */
 
     std::thread             poll_thread;
     std::atomic<bool>       poll_stop{false};
@@ -74,7 +83,7 @@ class BarAppletWidget : public WayfireWidget
         GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         gtk_container_add(GTK_CONTAINER(popup_window), vbox);
 
-        /* --- Brightness ------------------------------------------- */
+        /* --- Brightness (main display) ---------------------------- */
         GtkWidget *br_label = gtk_label_new(NULL);
         gtk_label_set_markup(GTK_LABEL(br_label), "<b>Brightness</b>");
         gtk_widget_set_halign(br_label, GTK_ALIGN_START);
@@ -94,6 +103,25 @@ class BarAppletWidget : public WayfireWidget
         GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
         gtk_box_pack_start(GTK_BOX(vbox), sep, FALSE, FALSE, 6);
 
+        /* --- LCD Brightness (SPI display) ------------------------- */
+        GtkWidget *lcd_label = gtk_label_new(NULL);
+        gtk_label_set_markup(GTK_LABEL(lcd_label), "<b>LCD Brightness</b>");
+        gtk_widget_set_halign(lcd_label, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(vbox), lcd_label, FALSE, FALSE, 4);
+
+        lcd_scale = gtk_scale_new_with_range(
+            GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
+        gtk_scale_set_draw_value(GTK_SCALE(lcd_scale), TRUE);
+        gtk_scale_set_value_pos(GTK_SCALE(lcd_scale), GTK_POS_RIGHT);
+        gtk_widget_set_size_request(lcd_scale, 220, -1);
+        g_signal_connect(lcd_scale, "button-release-event",
+                         G_CALLBACK(on_lcd_released_cb), this);
+        gtk_box_pack_start(GTK_BOX(vbox), lcd_scale, FALSE, FALSE, 0);
+
+        /* --- Separator -------------------------------------------- */
+        GtkWidget *sep2 = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_box_pack_start(GTK_BOX(vbox), sep2, FALSE, FALSE, 6);
+
         /* --- Volume ----------------------------------------------- */
         GtkWidget *vol_label = gtk_label_new(NULL);
         gtk_label_set_markup(GTK_LABEL(vol_label), "<b>Volume</b>");
@@ -108,6 +136,37 @@ class BarAppletWidget : public WayfireWidget
         g_signal_connect(volume_scale, "button-release-event",
                          G_CALLBACK(on_volume_released_cb), this);
         gtk_box_pack_start(GTK_BOX(vbox), volume_scale, FALSE, FALSE, 0);
+
+        /* --- Separator -------------------------------------------- */
+        GtkWidget *sep3 = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_box_pack_start(GTK_BOX(vbox), sep3, FALSE, FALSE, 6);
+
+        /* --- View Cycle (single button) --------------------------- */
+        GtkWidget *view_title = gtk_label_new(NULL);
+        gtk_label_set_markup(GTK_LABEL(view_title), "<b>View</b>");
+        gtk_widget_set_halign(view_title, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(vbox), view_title, FALSE, FALSE, 4);
+
+        view_button = gtk_button_new_with_label("Dashboard");
+        gtk_widget_set_hexpand(view_button, TRUE);
+        gtk_widget_set_tooltip_text(view_button,
+            "Click to cycle to the next view");
+        g_signal_connect(view_button, "clicked",
+                         G_CALLBACK(on_view_cycle_clicked_cb), this);
+        gtk_box_pack_start(GTK_BOX(vbox), view_button, FALSE, FALSE, 0);
+
+        /* --- Connection indicator --------------------------------- */
+        GtkWidget *conn_hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        conn_dot = gtk_drawing_area_new();
+        gtk_widget_set_size_request(conn_dot, 12, 12);
+        g_signal_connect(conn_dot, "draw",
+                         G_CALLBACK(on_conn_dot_draw_cb), this);
+
+        conn_label = gtk_label_new("Disconnected");
+        gtk_widget_set_halign(conn_label, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(conn_hbox), conn_dot, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(conn_hbox), conn_label, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(vbox), conn_hbox, FALSE, FALSE, 2);
 
         gtk_widget_show_all(popup_window);
         gtk_widget_hide(popup_window);
@@ -131,6 +190,16 @@ class BarAppletWidget : public WayfireWidget
         return FALSE;
     }
 
+    static gboolean on_lcd_released_cb(GtkWidget *, GdkEventButton *,
+                                        gpointer data)
+    {
+        auto *self = static_cast<BarAppletWidget *>(data);
+        int val = (int)gtk_range_get_value(GTK_RANGE(self->lcd_scale));
+        lcdstats_send_lcd_brightness(val);
+        self->last_lcd_brightness = val;
+        return FALSE;
+    }
+
     static gboolean on_volume_released_cb(GtkWidget *, GdkEventButton *,
                                            gpointer data)
     {
@@ -143,6 +212,128 @@ class BarAppletWidget : public WayfireWidget
         lcdstats_send_volume(val);
         self->last_volume = val;
         return FALSE;
+    }
+
+    /* Return the human-readable name for a view index */
+    static const char *view_name(int view)
+    {
+        switch (view) {
+            case 0:  return "Dashboard";
+            case 1:  return "Picture";
+            default: return nullptr;
+        }
+    }
+
+    /* Update the view-cycle button label to reflect the current view */
+    void update_view_button_label()
+    {
+        if (!view_button)
+            return;
+
+        int view = current_view;
+        if (view < 0)
+            view = 0;
+
+        const char *name = view_name(view);
+        if (!name) {
+            static char dynamic_label[32];
+            snprintf(dynamic_label, sizeof(dynamic_label), "View %d", view);
+            gtk_button_set_label(GTK_BUTTON(view_button), dynamic_label);
+        } else {
+            gtk_button_set_label(GTK_BUTTON(view_button), name);
+        }
+    }
+
+    /*
+     * Single view-cycle button: each click advances to the next view,
+     * wrapping around.  The view count is tracked locally (the server
+     * reports no count), and get_status is used to confirm the active
+     * view after each switch so the applet stays in sync even if the
+     * daemon's view set changes.
+     */
+    static void on_view_cycle_clicked_cb(GtkButton *, gpointer data)
+    {
+        auto *self = static_cast<BarAppletWidget *>(data);
+
+        int view = self->current_view;
+        if (view < 0)
+            view = 0;
+
+        int next = (view + 1) % self->view_count;
+        if (lcdstats_send_view(next) == 0) {
+            self->current_view = next;
+            self->update_view_button_label();
+
+            /* Confirm the daemon's active view (keeps us in sync). */
+            lcdstats_get_status_request();
+            lcdstats_status_t st = lcdstats_get_status();
+            if (st.view >= 0)
+                self->current_view = st.view;
+        }
+    }
+
+    /*
+     * Draw the connection-status dot (green = connected, red = not).
+     */
+    static gboolean on_conn_dot_draw_cb(GtkWidget *, cairo_t *cr,
+                                         gpointer data)
+    {
+        auto *self = static_cast<BarAppletWidget *>(data);
+        double r = 5.0;
+        cairo_arc(cr, r, r, r, 0, 2 * G_PI);
+        if (self->connected) {
+            cairo_set_source_rgb(cr, 0.20, 0.78, 0.35);
+        } else {
+            cairo_set_source_rgb(cr, 0.85, 0.25, 0.25);
+        }
+        cairo_fill(cr);
+        return FALSE;
+    }
+
+    /*
+     * Connection-state change callback.  Invoked from the lcdstats
+     * connection thread, so marshal the UI update onto the GTK main loop.
+     */
+    struct ConnUpdate
+    {
+        BarAppletWidget *self;
+        int              connected;
+    };
+
+    static gboolean apply_conn_update_cb(gpointer data)
+    {
+        auto *c = static_cast<ConnUpdate *>(data);
+        auto *self = c->self;
+        self->connected = c->connected;
+
+        if (self->conn_label)
+            gtk_label_set_text(GTK_LABEL(self->conn_label),
+                               c->connected ? "Connected" : "Disconnected");
+        if (self->conn_dot)
+            gtk_widget_queue_draw(self->conn_dot);
+
+        /* Refresh slider values from the daemon's reported state. */
+        lcdstats_status_t st = lcdstats_get_status();
+        if (st.brightness >= 0 && self->brightness_scale)
+            gtk_range_set_value(GTK_RANGE(self->brightness_scale), st.brightness);
+        if (st.lcd_brightness >= 0 && self->lcd_scale)
+            gtk_range_set_value(GTK_RANGE(self->lcd_scale), st.lcd_brightness);
+        if (st.volume >= 0 && self->volume_scale)
+            gtk_range_set_value(GTK_RANGE(self->volume_scale), st.volume);
+        if (st.view >= 0) {
+            self->current_view = st.view;
+            self->update_view_button_label();
+        }
+
+        delete c;
+        return G_SOURCE_REMOVE;
+    }
+
+    static void lcdstats_connect_cb(int connected, gpointer user_data)
+    {
+        auto *self = static_cast<BarAppletWidget *>(user_data);
+        auto *c = new ConnUpdate{self, connected};
+        g_idle_add(apply_conn_update_cb, c);
     }
 
     /* Result of one polling cycle, applied on the GTK main thread */
@@ -217,7 +408,8 @@ class BarAppletWidget : public WayfireWidget
     {
         build_popup();
 
-        /* Refresh current values from the display */
+        /* Refresh main-display brightness & volume from the hardware
+         * (DDC/CI) — these are the authoritative sources for the sliders. */
         int br, vol;
         {
             std::lock_guard<std::mutex> lk(io_mutex);
@@ -235,6 +427,27 @@ class BarAppletWidget : public WayfireWidget
             gtk_range_set_value(GTK_RANGE(volume_scale), vol);
             last_volume = vol;
         }
+
+        /* Refresh LCD brightness from the daemon's reported state
+         * (socket-only — there is no local hardware source). */
+        lcdstats_status_t st = lcdstats_get_status();
+        if (st.lcd_brightness >= 0)
+        {
+            gtk_range_set_value(GTK_RANGE(lcd_scale), st.lcd_brightness);
+            last_lcd_brightness = st.lcd_brightness;
+        }
+
+        /* Sync view from the server (parsed on connect) if we haven't yet */
+        if (current_view < 0)
+            current_view = st.view;
+        update_view_button_label();
+
+        /* Reflect the current connection state in the indicator. */
+        if (conn_label)
+            gtk_label_set_text(GTK_LABEL(conn_label),
+                               connected ? "Connected" : "Disconnected");
+        if (conn_dot)
+            gtk_widget_queue_draw(conn_dot);
 
         /* Use the wf-panel-pi framework popup helper — this handles
          * positioning, layer-shell, and auto-dismiss on click-outside. */
@@ -264,12 +477,18 @@ class BarAppletWidget : public WayfireWidget
                            panel_button, FALSE, FALSE, 0);
         gtk_widget_show_all(panel_button);
 
-        /* Connect to lcdstats daemon — current brightness & volume
-         * are sent automatically on connect (and on any reconnect). */
+        /* Connect to lcdstats daemon — current brightness, LCD brightness
+         * & volume are sent automatically on connect (and on any reconnect). */
         lcdstats_init();
+
+        /* Register a callback so the UI (view button, sliders, connection
+         * indicator) stays in sync when the connection state changes or the
+         * daemon reports new state. */
+        lcdstats_set_connect_callback(lcdstats_connect_cb, this);
 
         last_brightness = brightness_get();
         last_volume = volume_get();
+        last_lcd_brightness = -1;
 
         /* Poll at ~1Hz on a worker thread so the slow DDC/CI reads never
          * block the GTK main loop. External changes are mirrored to

@@ -15,10 +15,10 @@ WFP_CFLAGS  := $(shell $(PKG_CFG) --cflags wf-panel-pi)
 GTK_CFLAGS  := $(shell $(PKG_CFG) --cflags gtkmm-3.0)
 GTK_LIBS    := $(shell $(PKG_CFG) --libs   gtkmm-3.0)
 
-COMMON_FLAGS = -Wall -Wextra -fPIC -O2 $(GTK_CFLAGS) $(WFP_CFLAGS)
+COMMON_FLAGS = -Wall -Wextra -fPIC -O2 -pthread $(GTK_CFLAGS) $(WFP_CFLAGS)
 CXXFLAGS    += $(COMMON_FLAGS) -std=c++17
-CFLAGS      += -Wall -Wextra -fPIC -O2
-LDFLAGS     += -shared $(GTK_LIBS)
+CFLAGS      += -Wall -Wextra -fPIC -O2 -pthread
+LDFLAGS     += -shared -pthread $(GTK_LIBS)
 
 # Sources -----------------------------------------------------------------
 CXX_SRC = src/bar_applet.cpp
