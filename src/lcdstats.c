@@ -1,18 +1,28 @@
 /*
- * lcdstats.c - Send brightness/volume/view updates to lcdstats daemon
+ * lcdstats.c - Client for the lcdstats display daemon
  *
  * Maintains a persistent Unix domain socket connection to
- * /tmp/lcdstats.sock and sends newline-delimited JSON messages:
+ * /tmp/lcdstats.sock using a newline-delimited JSON (JSON Lines) protocol.
  *
- *   {"type": "brightness", "value": 75}\n
- *   {"type": "volume",     "value": 50}\n
- *   {"type": "view",       "value": 0}\n
+ * Client -> server messages:
  *
- * On every (re)connect the server sends a status JSON:
+ *   {"type": "brightness",     "value": 75}\n   # main display brightness 0-100
+ *   {"type": "lcd_brightness", "value": 75}\n   # SPI LCD backlight 0-100
+ *   {"type": "volume",         "value": 50}\n   # system volume 0-100
+ *   {"type": "view",           "value": 0}\n    # switch to screen view N
+ *   {"type": "get_status"}\n                     # request current state
  *
- *   {"type": "status", "brightness": 75.0, "volume": 50.0, "view": 0}\n
+ * Server -> client (on connect and in response to get_status):
  *
- * We parse this to keep our local view index in sync.
+ *   {"type": "status", "brightness": 75.0, "lcd_brightness": 75.0,
+ *    "volume": 50.0, "view": 0}\n
+ *
+ * A background connection-manager thread keeps the link alive:
+ *   - retries every 5s while the daemon is unavailable
+ *   - reconnects after 2s if the link drops
+ * On every (re)connect the status JSON is parsed (all four fields) and the
+ * last-sent brightness / lcd_brightness / volume values are re-sent so the
+ * daemon's state is restored after a restart.
  */
 
 #include "lcdstats.h"

@@ -9,8 +9,9 @@
  *   - if the connection drops, it reconnects after 2 seconds
  *
  * On every (re)connect the server sends a status JSON, which is parsed and
- * exposed via lcdstats_get_status().  The current brightness and volume are
- * also re-sent on connect so the daemon's state stays in sync.
+ * exposed via lcdstats_get_status().  The last-sent brightness, LCD
+ * brightness and volume values are also re-sent on connect so the daemon's
+ * state stays in sync.
  *
  * Protocol (client -> server):
  *   {"type": "brightness",     "value": 75}   # main display brightness 0-100

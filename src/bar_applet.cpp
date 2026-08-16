@@ -1,7 +1,8 @@
 /*
  * bar_applet - wf-panel-pi plugin for Raspberry Pi OS
  *
- * Provides brightness and volume controls in the Wayland taskbar.
+ * Provides brightness, LCD brightness, volume and view controls in the
+ * Wayland taskbar, keeping an external lcdstats display daemon in sync.
  *
  * Copyright (c) 2026 - MIT License
  */

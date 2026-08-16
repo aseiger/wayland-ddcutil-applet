@@ -8,11 +8,17 @@ the taskbar, using **DDC/CI** to talk to the monitor over I²C.
 
 - **Brightness slider** – reads/writes the monitor's brightness via DDC/CI
   (VCP feature `0x10`) using `ddcutil`.
+- **LCD brightness slider** – sets the SPI LCD display's backlight via the
+  `lcdstats` daemon (socket-only; the daemon applies it to the display).
 - **Volume slider** – reads/writes the monitor's built-in speaker volume via
   DDC/CI (VCP feature `0x62`) using `ddcutil`.
-- **lcdstats integration** – sends brightness and volume updates to a local
-  `lcdstats` daemon over a Unix domain socket (`/tmp/lcdstats.sock`), keeping
-  an external LCD status display in sync.
+- **View switcher** – a single button that cycles the daemon's screen views
+  (e.g. Dashboard → Picture → …); the label reflects the current view.
+- **lcdstats integration** – talks to a local `lcdstats` daemon over a Unix
+  domain socket (`/tmp/lcdstats.sock`) using a JSON Lines protocol, keeping an
+  external LCD status display in sync. A background thread keeps the link
+  alive (retries every 5s while the daemon is down, reconnects after 2s on a
+  drop) and a connection indicator shows the current state.
 - Single-click popup that auto-dismisses on click-outside.
 - Minimal dependencies – GTKmm 3.0 and the wf-panel-pi SDK.
 
@@ -81,7 +87,9 @@ bar_applet/
 |------------|-----------|
 | Brightness | `ddcutil getvcp 10` / `ddcutil setvcp 10 <value>` — DDC/CI VCP 0x10 (0–100). |
 | Volume     | `ddcutil getvcp 62` / `ddcutil setvcp 62 <value>` — DDC/CI VCP 0x62 (0–100). |
-| lcdstats   | Sends `{"type": "brightness", "value": N}` / `{"type": "volume", "value": N}` as newline-delimited JSON over a Unix stream socket at `/tmp/lcdstats.sock`. Reconnects automatically. |
+| LCD brightness | `{"type": "lcd_brightness", "value": N}` over the socket — the daemon applies it to the SPI LCD. |
+| View switch | `{"type": "view", "value": N}` over the socket; the applet cycles views locally and confirms the active view via `get_status`. |
+| lcdstats   | Newline-delimited JSON over a Unix stream socket at `/tmp/lcdstats.sock`. On connect the daemon sends a `status` message (brightness, lcd_brightness, volume, view); the applet re-sends its last values to restore state. A background thread keeps the link alive (5s retry / 2s reconnect). |
 
 ### DDC/CI Permissions
 
