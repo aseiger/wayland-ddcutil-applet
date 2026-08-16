@@ -319,6 +319,8 @@ class BarAppletWidget : public WayfireWidget
             gtk_range_set_value(GTK_RANGE(self->brightness_scale), st.brightness);
         if (st.lcd_brightness >= 0 && self->lcd_scale)
             gtk_range_set_value(GTK_RANGE(self->lcd_scale), st.lcd_brightness);
+        else if (self->last_lcd_brightness >= 0 && self->lcd_scale)
+            gtk_range_set_value(GTK_RANGE(self->lcd_scale), self->last_lcd_brightness);
         if (st.volume >= 0 && self->volume_scale)
             gtk_range_set_value(GTK_RANGE(self->volume_scale), st.volume);
         if (st.view >= 0) {
@@ -436,6 +438,11 @@ class BarAppletWidget : public WayfireWidget
         {
             gtk_range_set_value(GTK_RANGE(lcd_scale), st.lcd_brightness);
             last_lcd_brightness = st.lcd_brightness;
+        }
+        else if (last_lcd_brightness >= 0)
+        {
+            /* Server has no value yet — fall back to our last sent value. */
+            gtk_range_set_value(GTK_RANGE(lcd_scale), last_lcd_brightness);
         }
 
         /* Sync view from the server (parsed on connect) if we haven't yet */
