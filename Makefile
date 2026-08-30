@@ -15,6 +15,16 @@ WFP_CFLAGS  := $(shell $(PKG_CFG) --cflags wf-panel-pi)
 GTK_CFLAGS  := $(shell $(PKG_CFG) --cflags gtkmm-3.0)
 GTK_LIBS    := $(shell $(PKG_CFG) --libs   gtkmm-3.0)
 
+# In-process DDC/CI backend (optional but preferred): libddcutil.  When the
+# shared library is absent we compile ddc.c as a stub (-DDDC_NO_LIB) and the
+# applet keeps working through the `ddcutil` CLI fallback.
+HAVE_DDCUTIL := $(shell ldconfig -p 2>/dev/null | grep -q 'libddcutil\.so' && echo yes)
+ifeq ($(HAVE_DDCUTIL),yes)
+LDFLAGS     += -lddcutil
+else
+CFLAGS      += -DDDC_NO_LIB
+endif
+
 COMMON_FLAGS = -Wall -Wextra -fPIC -O2 -pthread $(GTK_CFLAGS) $(WFP_CFLAGS)
 CXXFLAGS    += $(COMMON_FLAGS) -std=c++17
 CFLAGS      += -Wall -Wextra -fPIC -O2 -pthread
@@ -22,14 +32,14 @@ LDFLAGS     += -shared -pthread $(GTK_LIBS)
 
 # Sources -----------------------------------------------------------------
 CXX_SRC = src/bar_applet.cpp
-C_SRC   = src/brightness.c src/volume.c src/lcdstats.c
+C_SRC   = src/ddc.c src/brightness.c src/volume.c src/lcdstats.c
 OBJS    = $(CXX_SRC:.cpp=.o) $(C_SRC:.c=.o)
 TARGET  = lib$(PLUGIN_NAME).so
 
 # Rules -------------------------------------------------------------------
 # NOTE: `all` must stay the first target in this file — it is make's default
 # goal.  (integration-test lives below for exactly that reason.)
-.PHONY: all clean install uninstall integration-test
+.PHONY: all clean install uninstall integration-test ddc-selftest
 
 all: $(TARGET)
 
@@ -38,6 +48,17 @@ all: $(TARGET)
 IPC_TEST_FILTER ?=
 integration-test:
 	python3 tests/test_ipc_integration.py $(IPC_TEST_FILTER)
+
+# Exercise the libddcutil backend against the real monitor (read VCP 0x10 /
+# 0x62, write+verify brightness, restore).  Needs libddcutil at build time.
+ddc-selftest:
+ifeq ($(HAVE_DDCUTIL),yes)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Isrc tests/ddc_selftest.c src/ddc.c -o build/ddc_selftest -lddcutil
+	build/ddc_selftest
+else
+	@echo "libddcutil not found (apt install libddcutil-dev) — selftest skipped"
+endif
 
 src/%.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
@@ -49,7 +70,7 @@ $(TARGET): $(OBJS)
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
 clean:
-	rm -f $(TARGET) $(OBJS) build/integration_client
+	rm -f $(TARGET) $(OBJS) build/integration_client build/ddc_selftest
 
 install: $(TARGET)
 	install -d $(DESTDIR)$(PLUGIN_DIR)

@@ -1,8 +1,10 @@
 /*
  * volume.c - Display speaker volume control via DDC/CI
  *
- * Uses `ddcutil` to read/write VCP feature 0x62 (Audio Speaker Volume).
- * ddcutil must be installed: sudo apt install ddcutil
+ * Reads/writes VCP feature 0x62 (Audio Speaker Volume) through the
+ * in-process libddcutil backend when it is active (see ddc.c); otherwise
+ * falls back to launching the `ddcutil` CLI.  Either way ddcutil must be
+ * installed:   sudo apt install ddcutil libddcutil-dev
  */
 
 #include "volume.h"
@@ -10,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "ddc.h"
 
 #define DDCUTIL     "ddcutil"
 #define VCP_VOLUME  "62"
@@ -73,12 +77,20 @@ static int set_vcp(const char *vcp_code, int value)
 
 int volume_get(void)
 {
-    return parse_getvcp(VCP_VOLUME);
+    int v = ddc_get_vcp(0x62);   /* in-process libddcutil path (if active) */
+    if (v >= 0)
+        return v;
+
+    return parse_getvcp(VCP_VOLUME);   /* CLI fallback */
 }
 
 int volume_set(int percent)
 {
     if (percent < 0)   percent = 0;
     if (percent > 100) percent = 100;
-    return set_vcp(VCP_VOLUME, percent);
+
+    if (ddc_set_vcp(0x62, percent) == 0)
+        return 0;
+
+    return set_vcp(VCP_VOLUME, percent);   /* CLI fallback */
 }

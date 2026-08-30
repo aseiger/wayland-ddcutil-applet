@@ -27,6 +27,7 @@ extern "C" {
 extern "C" {
 #include "brightness.h"
 #include "volume.h"
+#include "ddc.h"
 #include "lcdstats.h"
 }
 
@@ -663,6 +664,12 @@ class BarAppletWidget : public WayfireWidget
          * indicator) stays in sync when the connection state changes or the
          * daemon reports new state. */
         lcdstats_set_connect_callback(lcdstats_connect_cb, this);
+
+        /* Prefer the in-process libddcutil backend for DDC/CI reads/writes;
+         * if it can't open a display, brightness.c / volume.c transparently
+         * fall back to spawning the `ddcutil` CLI.  The one-time I2C probe
+         * happens here rather than on the first slider read. */
+        ddc_backend_init();
 
         last_brightness = brightness_get();
         last_volume = volume_get();

@@ -1,8 +1,10 @@
 /*
  * brightness.c - Display brightness control via DDC/CI
  *
- * Uses `ddcutil` to read/write VCP feature 0x10 (Brightness).
- * ddcutil must be installed: sudo apt install ddcutil
+ * Reads/writes VCP feature 0x10 (Brightness) through the in-process
+ * libddcutil backend when it is active (see ddc.c); otherwise falls back to
+ * launching the `ddcutil` CLI.  Either way ddcutil must be installed:
+ *   sudo apt install ddcutil libddcutil-dev
  */
 
 #include "brightness.h"
@@ -10,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "ddc.h"
 
 #define DDCUTIL      "ddcutil"
 #define VCP_BRIGHTNESS  "10"
@@ -78,12 +82,20 @@ int brightness_get_max(void)
 
 int brightness_get(void)
 {
-    return parse_getvcp(VCP_BRIGHTNESS);
+    int v = ddc_get_vcp(0x10);   /* in-process libddcutil path (if active) */
+    if (v >= 0)
+        return v;
+
+    return parse_getvcp(VCP_BRIGHTNESS);   /* CLI fallback */
 }
 
 int brightness_set(int value)
 {
     if (value < 0)   value = 0;
     if (value > 100) value = 100;
-    return set_vcp(VCP_BRIGHTNESS, value);
+
+    if (ddc_set_vcp(0x10, value) == 0)
+        return 0;
+
+    return set_vcp(VCP_BRIGHTNESS, value);   /* CLI fallback */
 }
