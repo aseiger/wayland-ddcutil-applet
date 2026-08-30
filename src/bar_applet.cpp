@@ -59,6 +59,7 @@ class BarAppletWidget : public WayfireWidget
 
     std::thread             poll_thread;
     std::atomic<bool>       poll_stop{false};
+    std::atomic<bool>       refresh_pending{false};  /* popup wants a fresh read now */
     std::mutex              poll_mutex;       /* guards poll_cv wait     */
     std::condition_variable poll_cv;
     std::mutex              io_mutex;         /* serializes DDC/CI access */
@@ -352,6 +353,8 @@ class BarAppletWidget : public WayfireWidget
         BarAppletWidget *self;
         int              brightness;   /* -1 == unchanged */
         int              volume;       /* -1 == unchanged */
+        bool             refresh_popup;/* true: a fresh daemon status was also
+                                          fetched — sync LCD slider + view label */
     };
 
     /* Apply mirrored changes on the main loop (UI + lcdstats) */
@@ -376,6 +379,30 @@ class BarAppletWidget : public WayfireWidget
                 gtk_range_set_value(GTK_RANGE(self->volume_scale), r->volume);
         }
 
+        /* A popup-triggered refresh also carries a fresh daemon status —
+         * slide the LCD slider and view label to it (the DDC values above
+         * already corrected brightness/volume). */
+        if (r->refresh_popup && self->popup_window &&
+            gtk_widget_get_visible(self->popup_window))
+        {
+            lcdstats_status_t st = lcdstats_get_status();
+            if (st.lcd_brightness >= 0)
+            {
+                if (self->lcd_scale)
+                    gtk_range_set_value(GTK_RANGE(self->lcd_scale), st.lcd_brightness);
+                self->last_lcd_brightness = st.lcd_brightness;
+            }
+            else if (self->last_lcd_brightness >= 0 && self->lcd_scale)
+                gtk_range_set_value(GTK_RANGE(self->lcd_scale),
+                                    self->last_lcd_brightness);
+
+            if (st.view >= 0)
+            {
+                self->current_view = st.view;
+                self->update_view_button_label();
+            }
+        }
+
         delete r;
         return G_SOURCE_REMOVE;
     }
@@ -385,6 +412,10 @@ class BarAppletWidget : public WayfireWidget
     {
         while (!poll_stop)
         {
+            /* True when a popup just opened and wants an immediate hardware
+             * + status refresh (skips the interval wait at the bottom). */
+            bool refresh = refresh_pending.exchange(false);
+
             int br, vol;
             {
                 std::lock_guard<std::mutex> lk(io_mutex);
@@ -392,17 +423,23 @@ class BarAppletWidget : public WayfireWidget
                 vol = volume_get();
             }
 
+            /* Fresh daemon status for the just-opened popup.  This blocks up
+             * to ~400 ms, but we are off the GTK main thread now. */
+            if (refresh)
+                lcdstats_get_status_request();
+
             int br_changed  = (br  >= 0 && br  != last_brightness) ? br  : -1;
             int vol_changed = (vol >= 0 && vol != last_volume)     ? vol : -1;
-            if (br_changed >= 0 || vol_changed >= 0)
+            if (br_changed >= 0 || vol_changed >= 0 || refresh)
             {
-                auto *r = new PollResult{this, br_changed, vol_changed};
+                auto *r = new PollResult{this, br_changed, vol_changed, refresh};
                 g_idle_add(apply_poll_result_cb, r);
             }
 
             std::unique_lock<std::mutex> lk(poll_mutex);
             poll_cv.wait_for(lk, std::chrono::milliseconds(POLL_INTERVAL_MS),
-                             [this] { return poll_stop.load(); });
+                             [this] { return poll_stop.load() ||
+                                             refresh_pending.exchange(false); });
         }
     }
 
@@ -418,30 +455,19 @@ class BarAppletWidget : public WayfireWidget
     {
         build_popup();
 
-        /* Refresh main-display brightness & volume from the hardware
-         * (DDC/CI) — these are the authoritative sources for the sliders. */
-        int br, vol;
-        {
-            std::lock_guard<std::mutex> lk(io_mutex);
-            br  = brightness_get();
-            vol = volume_get();
-        }
-        if (br >= 0)
-        {
-            gtk_range_set_value(GTK_RANGE(brightness_scale), br);
-            last_brightness = br;
-        }
-
-        if (vol >= 0)
-        {
-            gtk_range_set_value(GTK_RANGE(volume_scale), vol);
-            last_volume = vol;
-        }
+        /* Main-display brightness & volume: start from the last known
+         * hardware values (kept fresh by the background poll).  A fresh
+         * DDC/CI read is requested off the GTK thread at the end of this
+         * function and applied in place when it lands, so the popup can
+         * appear instantly instead of waiting on ddcutil. */
+        if (last_brightness >= 0)
+            gtk_range_set_value(GTK_RANGE(brightness_scale), last_brightness);
+        if (last_volume >= 0)
+            gtk_range_set_value(GTK_RANGE(volume_scale), last_volume);
 
         /* Refresh LCD brightness from the daemon's reported state
-         * (socket-only — there is no local hardware source).
-         * Request a fresh status so the cache is up to date. */
-        lcdstats_get_status_request();
+         * (socket-only — there is no local hardware source).  The status
+         * cache is updated by the background refresh requested below. */
         lcdstats_status_t st = lcdstats_get_status();
         if (st.lcd_brightness >= 0)
         {
@@ -469,6 +495,13 @@ class BarAppletWidget : public WayfireWidget
         /* Use the wf-panel-pi framework popup helper — this handles
          * positioning, layer-shell, and auto-dismiss on click-outside. */
         popup_window_at_button(popup_window, panel_button);
+
+        /* Now wake the poll thread for an immediate hardware + daemon status
+         * refresh; results are applied to the (now visible) sliders in place.
+         * Nothing here blocks: the DDC reads and status request run off the
+         * GTK main thread. */
+        refresh_pending = true;
+        poll_cv.notify_all();
     }
 
   public:
