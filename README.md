@@ -30,10 +30,11 @@ Install the build dependencies on your Raspberry Pi:
 
 ```bash
 sudo apt update
-sudo apt install build-essential pkg-config wf-panel-pi-dev libgtkmm-3.0-dev ddcutil
+sudo apt install build-essential pkg-config wf-panel-pi-dev libgtkmm-3.0-dev ddcutil libddcutil-dev
 ```
-
-`ddcutil` is also needed at runtime for brightness and volume control.
+`libddcutil-dev` is optional but recommended: it enables the in-process DDC/CI
+backend (no process spawning per read/write).  Without it the applet still
+works, falling back to launching the `ddcutil` CLI as before.
 
 ## Building
 
@@ -100,6 +101,8 @@ bar_applet/
 │   └── bar_applet.desktop    # Plugin descriptor
 ├── src/
 │   ├── bar_applet.cpp        # Main plugin (UI, wf-panel-pi integration)
+│   ├── ddc.c                 # DDC/CI backend: libddcutil in-process + CLI fallback
+│   ├── ddc.h
 │   ├── brightness.c          # Brightness backend (DDC/CI via ddcutil)
 │   ├── brightness.h
 │   ├── lcdstats.c            # lcdstats daemon client (Unix socket, JSON)
@@ -114,17 +117,18 @@ bar_applet/
 
 | Component  | Mechanism |
 |------------|-----------|
-| Brightness | `ddcutil getvcp 10` / `ddcutil setvcp 10 <value>` — DDC/CI VCP 0x10 (0–100). |
-| Volume     | `ddcutil getvcp 62` / `ddcutil setvcp 62 <value>` — DDC/CI VCP 0x62 (0–100). |
+| Brightness | DDC/CI VCP 0x10 (0–100) via libddcutil in-process when available (`src/ddc.c`), else `ddcutil getvcp/setvcp 10`. |
+| Volume     | DDC/CI VCP 0x62 (0–100) via libddcutil in-process when available, else `ddcutil getvcp/setvcp 62`. |
 | LCD brightness | `{"type": "lcd_brightness", "value": N}` over the socket — the daemon applies it to the SPI LCD. |
 | View switch | `{"type": "view", "value": N}` over the socket; the applet cycles views locally and confirms the active view via `get_status`. |
 | lcdstats   | Newline-delimited JSON over a Unix stream socket at `/tmp/lcdstats.sock`. On connect the daemon sends a `status` message (brightness, lcd_brightness, volume, view); the applet re-sends its last values to restore state. A background thread keeps the link alive (5s retry / 2s reconnect). |
 
 ### DDC/CI Permissions
 
-`ddcutil` communicates over the `/dev/i2c-*` device nodes. By default these
-are accessible only to root. To allow your user to run `ddcutil` without
-`sudo`, add yourself to the `i2c` group:
+DDC/CI goes over the `/dev/i2c-*` device nodes (libddcutil opens them
+directly; the CLI fallback does the same).  By default these are accessible
+only to root. To allow your user without `sudo`, add yourself to the `i2c`
+group:
 
 ```bash
 sudo usermod -aG i2c $USER
