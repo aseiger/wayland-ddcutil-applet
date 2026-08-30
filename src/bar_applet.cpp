@@ -30,6 +30,13 @@ extern "C" {
 #include "lcdstats.h"
 }
 
+/* Steady-clock milliseconds, for local-activity timestamps. */
+static long long now_ms()
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 /* ------------------------------------------------------------------ */
 /*  Plugin class                                                      */
 /* ------------------------------------------------------------------ */
@@ -60,6 +67,25 @@ class BarAppletWidget : public WayfireWidget
     std::thread             poll_thread;
     std::atomic<bool>       poll_stop{false};
     std::atomic<bool>       refresh_pending{false};  /* popup wants a fresh read now */
+
+    /* Slider write jobs, drained by poll_loop off the GTK thread (ddcutil
+     * calls take ~200-400 ms and must not block the UI).  -1 == none. */
+    std::atomic<int>       job_brightness{-1};
+    std::atomic<int>       job_volume{-1};
+    std::atomic<int>       job_lcd{-1};
+    std::atomic<bool>      job_queued{false};
+
+    /* Last local slider activity per channel (steady-clock ms).  External-
+     * change mirroring is suppressed shortly after, so a write still in
+     * flight cannot yank a live drag backwards. */
+    static constexpr long long MIRROR_SUPPRESS_MS = 1500;
+    std::atomic<long long> last_local_brightness{0};
+    std::atomic<long long> last_local_volume{0};
+
+    /* Set while we move sliders programmatically (mirrors, cache restore),
+     * so value-changed doesn't queue redundant jobs for it. */
+    bool                   programmatic_slider_update = false;
+
     std::mutex              poll_mutex;       /* guards poll_cv wait     */
     std::condition_variable poll_cv;
     std::mutex              io_mutex;         /* serializes DDC/CI access */
@@ -101,8 +127,14 @@ class BarAppletWidget : public WayfireWidget
         gtk_scale_set_draw_value(GTK_SCALE(brightness_scale), TRUE);
         gtk_scale_set_value_pos(GTK_SCALE(brightness_scale), GTK_POS_RIGHT);
         gtk_widget_set_size_request(brightness_scale, 220, -1);
+        g_signal_connect(brightness_scale, "value-changed",
+                         G_CALLBACK(on_slider_value_changed_cb), this);
+        g_signal_connect(brightness_scale, "button-press-event",
+                         G_CALLBACK(on_slider_button_press_cb), this);
         g_signal_connect(brightness_scale, "button-release-event",
-                         G_CALLBACK(on_brightness_released_cb), this);
+                         G_CALLBACK(on_slider_released_cb), this);
+        gtk_widget_set_tooltip_text(brightness_scale,
+            "Drag to set — double-click: 100%, Shift+double-click: 0%");
         gtk_box_pack_start(GTK_BOX(vbox), brightness_scale, FALSE, FALSE, 0);
 
         /* --- Separator -------------------------------------------- */
@@ -120,8 +152,14 @@ class BarAppletWidget : public WayfireWidget
         gtk_scale_set_draw_value(GTK_SCALE(lcd_scale), TRUE);
         gtk_scale_set_value_pos(GTK_SCALE(lcd_scale), GTK_POS_RIGHT);
         gtk_widget_set_size_request(lcd_scale, 220, -1);
+        g_signal_connect(lcd_scale, "value-changed",
+                         G_CALLBACK(on_slider_value_changed_cb), this);
+        g_signal_connect(lcd_scale, "button-press-event",
+                         G_CALLBACK(on_slider_button_press_cb), this);
         g_signal_connect(lcd_scale, "button-release-event",
-                         G_CALLBACK(on_lcd_released_cb), this);
+                         G_CALLBACK(on_slider_released_cb), this);
+        gtk_widget_set_tooltip_text(lcd_scale,
+            "Drag to set — double-click: 100%, Shift+double-click: 0%");
         gtk_box_pack_start(GTK_BOX(vbox), lcd_scale, FALSE, FALSE, 0);
 
         /* --- Separator -------------------------------------------- */
@@ -139,8 +177,14 @@ class BarAppletWidget : public WayfireWidget
         gtk_scale_set_draw_value(GTK_SCALE(volume_scale), TRUE);
         gtk_scale_set_value_pos(GTK_SCALE(volume_scale), GTK_POS_RIGHT);
         gtk_widget_set_size_request(volume_scale, 220, -1);
+        g_signal_connect(volume_scale, "value-changed",
+                         G_CALLBACK(on_slider_value_changed_cb), this);
+        g_signal_connect(volume_scale, "button-press-event",
+                         G_CALLBACK(on_slider_button_press_cb), this);
         g_signal_connect(volume_scale, "button-release-event",
-                         G_CALLBACK(on_volume_released_cb), this);
+                         G_CALLBACK(on_slider_released_cb), this);
+        gtk_widget_set_tooltip_text(volume_scale,
+            "Drag to set — double-click: 100%, Shift+double-click: 0%");
         gtk_box_pack_start(GTK_BOX(vbox), volume_scale, FALSE, FALSE, 0);
 
         /* --- Separator -------------------------------------------- */
@@ -182,41 +226,82 @@ class BarAppletWidget : public WayfireWidget
     /*  Callbacks (static C-style for g_signal_connect)               */
     /* -------------------------------------------------------------- */
 
-    static gboolean on_brightness_released_cb(GtkWidget *, GdkEventButton *,
-                                               gpointer data)
+    /* -------------------------------------------------------------- */
+    /*  Slider handling                                                */
+    /*  Sliders apply live: every change queues a write that poll_loop */
+    /*  drains off the GTK thread, so it doesn't matter where or how   */
+    /*  the drag ends — even if you release outside this window.       */
+    /* -------------------------------------------------------------- */
+
+    int slider_which(GtkWidget *s) const
+    {
+        return (gpointer)s == (gpointer)brightness_scale ? 0 :
+               (gpointer)s == (gpointer)volume_scale     ? 1 : 2;
+    }
+
+    /* Queue the slider's current value for off-thread application.  Rapid
+     * changes coalesce — the worker always writes the latest value. */
+    void queue_slider_value(GtkWidget *s, double val)
+    {
+        int v = (int)(val + 0.5);
+        int which = slider_which(s);
+
+        if (which == 0)      job_brightness.store(v);
+        else if (which == 1) job_volume.store(v);
+        else                 job_lcd.store(v);
+
+        if (which != 2) {
+            long long now = now_ms();
+            if (which == 0) last_local_brightness.store(now);
+            else            last_local_volume.store(now);
+        }
+
+        bool was = job_queued.exchange(true);
+        if (!was)
+            poll_cv.notify_all();
+    }
+
+    /* Move a slider without queueing a write (cache restore, mirrors). */
+    void set_slider_value(GtkWidget *s, double v)
+    {
+        programmatic_slider_update = true;
+        gtk_range_set_value(GTK_RANGE(s), v);
+        programmatic_slider_update = false;
+    }
+
+    static gboolean on_slider_value_changed_cb(GtkRange *range, gpointer data)
     {
         auto *self = static_cast<BarAppletWidget *>(data);
-        int val = (int)gtk_range_get_value(GTK_RANGE(self->brightness_scale));
-        {
-            std::lock_guard<std::mutex> lk(self->io_mutex);
-            brightness_set(val);
-        }
-        lcdstats_send_brightness(val);
-        self->last_brightness = val;
+        if (self->programmatic_slider_update)
+            return FALSE;
+
+        self->queue_slider_value(GTK_WIDGET(range), gtk_range_get_value(range));
         return FALSE;
     }
 
-    static gboolean on_lcd_released_cb(GtkWidget *, GdkEventButton *,
-                                        gpointer data)
+    /* Double-click a slider to jump it straight to an extreme: plain = max,
+     * Shift+double-click = 0.  Makes exact min/max easy without fighting the
+     * edge of this (small) window. */
+    static gboolean on_slider_button_press_cb(GtkWidget *w, GdkEventButton *event,
+                                               gpointer)
     {
-        auto *self = static_cast<BarAppletWidget *>(data);
-        int val = (int)gtk_range_get_value(GTK_RANGE(self->lcd_scale));
-        lcdstats_send_lcd_brightness(val);
-        self->last_lcd_brightness = val;
-        return FALSE;
+        if (event->type != GDK_2BUTTON_PRESS)
+            return FALSE;   /* ordinary press: let the default jump happen */
+
+        double target = (event->state & GDK_SHIFT_MASK)
+                           ? 0.0
+                           : gtk_adjustment_get_upper(gtk_range_get_adjustment(GTK_RANGE(w)));
+        gtk_range_set_value(GTK_RANGE(w), target);  /* fires value-changed → queued */
+        return TRUE;   /* suppress the default jump-to-click-position */
     }
 
-    static gboolean on_volume_released_cb(GtkWidget *, GdkEventButton *,
-                                           gpointer data)
+    /* Release is a safety-net flush: value-changed already queued every step
+     * of the drag, and on Wayland the release can land outside this window —
+     * but queue whatever we currently show anyway. */
+    static gboolean on_slider_released_cb(GtkWidget *w, GdkEventButton *, gpointer data)
     {
         auto *self = static_cast<BarAppletWidget *>(data);
-        int val = (int)gtk_range_get_value(GTK_RANGE(self->volume_scale));
-        {
-            std::lock_guard<std::mutex> lk(self->io_mutex);
-            volume_set(val);
-        }
-        lcdstats_send_volume(val);
-        self->last_volume = val;
+        self->queue_slider_value(w, gtk_range_get_value(GTK_RANGE(w)));
         return FALSE;
     }
 
@@ -324,13 +409,13 @@ class BarAppletWidget : public WayfireWidget
         /* Refresh slider values from the daemon's reported state. */
         lcdstats_status_t st = lcdstats_get_status();
         if (st.brightness >= 0 && self->brightness_scale)
-            gtk_range_set_value(GTK_RANGE(self->brightness_scale), st.brightness);
+            self->set_slider_value(self->brightness_scale, st.brightness);
         if (st.lcd_brightness >= 0 && self->lcd_scale)
-            gtk_range_set_value(GTK_RANGE(self->lcd_scale), st.lcd_brightness);
+            self->set_slider_value(self->lcd_scale, st.lcd_brightness);
         else if (self->last_lcd_brightness >= 0 && self->lcd_scale)
-            gtk_range_set_value(GTK_RANGE(self->lcd_scale), self->last_lcd_brightness);
+            self->set_slider_value(self->lcd_scale, self->last_lcd_brightness);
         if (st.volume >= 0 && self->volume_scale)
-            gtk_range_set_value(GTK_RANGE(self->volume_scale), st.volume);
+            self->set_slider_value(self->volume_scale, st.volume);
         if (st.view >= 0) {
             self->current_view = st.view;
             self->update_view_button_label();
@@ -355,6 +440,8 @@ class BarAppletWidget : public WayfireWidget
         int              volume;       /* -1 == unchanged */
         bool             refresh_popup;/* true: a fresh daemon status was also
                                           fetched — sync LCD slider + view label */
+        bool             local = false;/* true: local job completed — bookkeeping only */
+        int              lcd   = -1;   /* last locally applied LCD value, or -1 */
     };
 
     /* Apply mirrored changes on the main loop (UI + lcdstats) */
@@ -363,12 +450,22 @@ class BarAppletWidget : public WayfireWidget
         auto *r = static_cast<PollResult *>(data);
         auto *self = r->self;
 
+        /* Local job completions only need bookkeeping — the poll worker has
+         * already applied these values to hardware/daemon. */
+        if (r->local) {
+            if (r->brightness >= 0) self->last_brightness = r->brightness;
+            if (r->volume >= 0)     self->last_volume = r->volume;
+            if (r->lcd >= 0)        self->last_lcd_brightness = r->lcd;
+            delete r;
+            return G_SOURCE_REMOVE;
+        }
+
         if (r->brightness >= 0)
         {
             self->last_brightness = r->brightness;
             lcdstats_send_brightness(r->brightness);
             if (self->popup_window && gtk_widget_get_visible(self->popup_window) && self->brightness_scale)
-                gtk_range_set_value(GTK_RANGE(self->brightness_scale), r->brightness);
+                self->set_slider_value(self->brightness_scale, r->brightness);
         }
 
         if (r->volume >= 0)
@@ -376,7 +473,7 @@ class BarAppletWidget : public WayfireWidget
             self->last_volume = r->volume;
             lcdstats_send_volume(r->volume);
             if (self->popup_window && gtk_widget_get_visible(self->popup_window) && self->volume_scale)
-                gtk_range_set_value(GTK_RANGE(self->volume_scale), r->volume);
+                self->set_slider_value(self->volume_scale, r->volume);
         }
 
         /* A popup-triggered refresh also carries a fresh daemon status —
@@ -389,12 +486,12 @@ class BarAppletWidget : public WayfireWidget
             if (st.lcd_brightness >= 0)
             {
                 if (self->lcd_scale)
-                    gtk_range_set_value(GTK_RANGE(self->lcd_scale), st.lcd_brightness);
+                    self->set_slider_value(self->lcd_scale, st.lcd_brightness);
                 self->last_lcd_brightness = st.lcd_brightness;
             }
             else if (self->last_lcd_brightness >= 0 && self->lcd_scale)
-                gtk_range_set_value(GTK_RANGE(self->lcd_scale),
-                                    self->last_lcd_brightness);
+                self->set_slider_value(self->lcd_scale,
+                                       self->last_lcd_brightness);
 
             if (st.view >= 0)
             {
@@ -416,6 +513,29 @@ class BarAppletWidget : public WayfireWidget
              * + status refresh (skips the interval wait at the bottom). */
             bool refresh = refresh_pending.exchange(false);
 
+            /* --- Queued slider writes (off the GTK thread; ddcutil is slow) --- */
+            job_queued.store(false);   /* consume flag first: new changes re-queue + notify */
+            int jb = job_brightness.exchange(-1);
+            int jv = job_volume.exchange(-1);
+            int jl = job_lcd.exchange(-1);
+
+            if (jb >= 0 || jv >= 0) {
+                std::lock_guard<std::mutex> lk(io_mutex);
+                if (jb >= 0) brightness_set(jb);
+                if (jv >= 0) volume_set(jv);
+            }
+            if (jl >= 0)
+                lcdstats_send_lcd_brightness(jl);
+
+            if (jb >= 0 || jv >= 0 || jl >= 0) {
+                /* Sync the daemon's copy of the hardware values too. */
+                if (jb >= 0) lcdstats_send_brightness(jb);
+                if (jv >= 0) lcdstats_send_volume(jv);
+
+                auto *r = new PollResult{this, jb, jv, false, true, jl};
+                g_idle_add(apply_poll_result_cb, r);   /* bookkeeping only */
+            }
+
             int br, vol;
             {
                 std::lock_guard<std::mutex> lk(io_mutex);
@@ -428,8 +548,15 @@ class BarAppletWidget : public WayfireWidget
             if (refresh)
                 lcdstats_get_status_request();
 
-            int br_changed  = (br  >= 0 && br  != last_brightness) ? br  : -1;
-            int vol_changed = (vol >= 0 && vol != last_volume)     ? vol : -1;
+            long long now = now_ms();
+            int br_changed  = -1, vol_changed = -1;
+            if (br >= 0 && br != last_brightness &&
+                now - last_local_brightness.load() > MIRROR_SUPPRESS_MS)
+                br_changed = br;
+            if (vol >= 0 && vol != last_volume &&
+                now - last_local_volume.load() > MIRROR_SUPPRESS_MS)
+                vol_changed = vol;
+
             if (br_changed >= 0 || vol_changed >= 0 || refresh)
             {
                 auto *r = new PollResult{this, br_changed, vol_changed, refresh};
@@ -439,7 +566,8 @@ class BarAppletWidget : public WayfireWidget
             std::unique_lock<std::mutex> lk(poll_mutex);
             poll_cv.wait_for(lk, std::chrono::milliseconds(POLL_INTERVAL_MS),
                              [this] { return poll_stop.load() ||
-                                             refresh_pending.exchange(false); });
+                                             job_queued.load() ||
+                                             refresh_pending.load(); });
         }
     }
 
@@ -461,9 +589,9 @@ class BarAppletWidget : public WayfireWidget
          * function and applied in place when it lands, so the popup can
          * appear instantly instead of waiting on ddcutil. */
         if (last_brightness >= 0)
-            gtk_range_set_value(GTK_RANGE(brightness_scale), last_brightness);
+            set_slider_value(brightness_scale, last_brightness);
         if (last_volume >= 0)
-            gtk_range_set_value(GTK_RANGE(volume_scale), last_volume);
+            set_slider_value(volume_scale, last_volume);
 
         /* Refresh LCD brightness from the daemon's reported state
          * (socket-only — there is no local hardware source).  The status
@@ -471,13 +599,13 @@ class BarAppletWidget : public WayfireWidget
         lcdstats_status_t st = lcdstats_get_status();
         if (st.lcd_brightness >= 0)
         {
-            gtk_range_set_value(GTK_RANGE(lcd_scale), st.lcd_brightness);
+            set_slider_value(lcd_scale, st.lcd_brightness);
             last_lcd_brightness = st.lcd_brightness;
         }
         else if (last_lcd_brightness >= 0)
         {
             /* Server has no value yet — fall back to our last sent value. */
-            gtk_range_set_value(GTK_RANGE(lcd_scale), last_lcd_brightness);
+            set_slider_value(lcd_scale, last_lcd_brightness);
         }
 
         /* Sync view from the server (parsed on connect) if we haven't yet */
