@@ -27,9 +27,17 @@ OBJS    = $(CXX_SRC:.cpp=.o) $(C_SRC:.c=.o)
 TARGET  = lib$(PLUGIN_NAME).so
 
 # Rules -------------------------------------------------------------------
-.PHONY: all clean install uninstall
+# NOTE: `all` must stay the first target in this file — it is make's default
+# goal.  (integration-test lives below for exactly that reason.)
+.PHONY: all clean install uninstall integration-test
 
 all: $(TARGET)
+
+# Integration tests (real C client <-> real Python displaycontrol server,
+# on a private socket — safe alongside the live lcdstats service).
+IPC_TEST_FILTER ?=
+integration-test:
+	python3 tests/test_ipc_integration.py $(IPC_TEST_FILTER)
 
 src/%.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
@@ -41,7 +49,7 @@ $(TARGET): $(OBJS)
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
 clean:
-	rm -f $(TARGET) $(OBJS)
+	rm -f $(TARGET) $(OBJS) build/integration_client
 
 install: $(TARGET)
 	install -d $(DESTDIR)$(PLUGIN_DIR)

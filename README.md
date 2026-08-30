@@ -12,8 +12,10 @@ the taskbar, using **DDC/CI** to talk to the monitor over I²C.
   `lcdstats` daemon (socket-only; the daemon applies it to the display).
 - **Volume slider** – reads/writes the monitor's built-in speaker volume via
   DDC/CI (VCP feature `0x62`) using `ddcutil`.
-- **View switcher** – a single button that cycles the daemon's screen views
-  (e.g. Dashboard → Picture → …); the label reflects the current view.
+- **View switcher** – a single button that cycles the daemon's screen views;
+  the screen list and names come from the display server (the `views` field
+  of status messages, its source of truth) and are refreshed after every
+  cycle click; the label reflects the current view.
 - **lcdstats integration** – talks to a local `lcdstats` daemon over a Unix
   domain socket (`/tmp/lcdstats.sock`) using a JSON Lines protocol, keeping an
   external LCD status display in sync. A background thread keeps the link
@@ -40,6 +42,33 @@ make
 ```
 
 This produces `libbar_applet.so` in the project root.
+
+## Testing
+
+```bash
+make integration-test              # full IPC suite (real C client <-> real server)
+IPC_TEST_FILTER=reconnect make integration-test   # run one test by name fragment
+```
+
+The suite (`tests/test_ipc_integration.py`) drives the **real** `src/lcdstats.c`
+client — built into a small line-oriented harness — against the **real**
+`DisplayControl/display_server.py` (located via `DISPLAYCONTROL_DIR`, or
+auto-detected at `../../../DisplayControl`). Servers run in-process on private
+sockets in a temp dir, so the suite is safe to run alongside the live
+`lcdstats.service`; it never touches `/tmp/lcdstats.sock`.
+
+The C client honours an optional override for its socket path, which is what
+makes isolated testing possible:
+
+```bash
+LCDSTATS_SOCK_PATH=/tmp/other.sock   # default: /tmp/lcdstats.sock
+```
+
+Covered: connect + initial status, brightness/LCD/volume round-trips, view
+cycling against the server's `views` registry, out-of-range clamping,
+disconnect/reconnect with state resend, legacy daemons without a `views`
+field (graceful 2-view fallback), multi-client consistency, malformed
+messages (server must survive), and escaped view names in status output.
 
 ## Installing
 

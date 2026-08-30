@@ -22,11 +22,22 @@
  *
  * Server -> client (on connect and in response to get_status):
  *   {"type": "status", "brightness": 75.0, "lcd_brightness": 75.0,
- *    "volume": 50.0, "view": 0}
+ *    "volume": 50.0, "view": 0,
+ *    "views": ["Dashboard", "Fluid", "Repeater"]}
+ *
+ * The `views` field is the daemon's screen registry (the source of truth
+ * for available screens and their names): a JSON array of name strings in
+ * view-index order.  Clients should not hardcode their own list.
  */
 
 #ifndef LCDSTATS_H
 #define LCDSTATS_H
+
+/* Upper bound on the number of registered screens we will store. */
+#define LCDSTATS_MAX_VIEWS      8
+
+/* Per-name buffer size, including the NUL terminator. */
+#define LCDSTATS_VIEW_NAME_LEN 32
 
 /* Forward declaration for callback user_data */
 typedef void *gpointer;
@@ -40,6 +51,11 @@ typedef struct {
     int lcd_brightness;  /* SPI LCD backlight, 0-100 or -1       */
     int volume;          /* system volume, 0-100 or -1           */
     int view;            /* active view index, >= 0 or -1        */
+    int view_count;      /* number of registered screens (>= 0),
+                             -1 until a status with "views" is seen */
+    char view_names[LCDSTATS_MAX_VIEWS][LCDSTATS_VIEW_NAME_LEN];
+                          /* screen names, position == view index;
+                             empty string if not provided          */
 } lcdstats_status_t;
 
 /*

@@ -50,7 +50,11 @@ class BarAppletWidget : public WayfireWidget
     int            last_lcd_brightness = -1;
     int            last_volume = -1;
     int            current_view = -1;        /* -1 = unknown        */
-    int            view_count = 2;           /* known view count     */
+
+    /* Fallback cycle length for daemons that do not advertise a screen
+     * registry in their status messages.  Current daemons send "views" in
+     * every status — that list is the source of truth and is used instead. */
+    static constexpr int LEGACY_VIEW_COUNT = 2;
     int            connected = 0;            /* 1 if socket is up    */
 
     std::thread             poll_thread;
@@ -215,17 +219,18 @@ class BarAppletWidget : public WayfireWidget
         return FALSE;
     }
 
-    /* Return the human-readable name for a view index */
-    static const char *view_name(int view)
+    /* Number of screens the daemon currently registers, or the legacy
+     * fallback until a status with a "views" registry has been received. */
+    int known_view_count() const
     {
-        switch (view) {
-            case 0:  return "Dashboard";
-            case 1:  return "Picture";
-            default: return nullptr;
-        }
+        lcdstats_status_t st = lcdstats_get_status();
+        return (st.view_count >= 1) ? st.view_count : LEGACY_VIEW_COUNT;
     }
 
-    /* Update the view-cycle button label to reflect the current view */
+    /* Update the view-cycle button label to reflect the current view.
+     * The screen name comes from the daemon's registry — the server is the
+     * source of truth for screens and their names; fall back to "View N"
+     * until a registry has been received. */
     void update_view_button_label()
     {
         if (!view_button)
@@ -235,42 +240,44 @@ class BarAppletWidget : public WayfireWidget
         if (view < 0)
             view = 0;
 
-        const char *name = view_name(view);
+        lcdstats_status_t st = lcdstats_get_status();
+        const char *name = (st.view_count > view && st.view_names[view][0] != '\0')
+                               ? st.view_names[view]
+                               : nullptr;
         if (!name) {
             static char dynamic_label[32];
             snprintf(dynamic_label, sizeof(dynamic_label), "View %d", view);
-            gtk_button_set_label(GTK_BUTTON(view_button), dynamic_label);
-        } else {
-            gtk_button_set_label(GTK_BUTTON(view_button), name);
+            name = dynamic_label;
         }
+        gtk_button_set_label(GTK_BUTTON(view_button), name);
     }
 
     /*
      * Single view-cycle button: each click advances to the next view,
-     * wrapping around.  The view count is tracked locally (the server
-     * reports no count), and get_status is used to confirm the active
-     * view after each switch so the applet stays in sync even if the
-     * daemon's view set changes.
+     * wrapping around.  The screen list (count + names) is owned by the
+     * display server and re-fetched after every click, so newly added
+     * screens show up without restarting the applet.
      */
     static void on_view_cycle_clicked_cb(GtkButton *, gpointer data)
     {
         auto *self = static_cast<BarAppletWidget *>(data);
 
-        int view = self->current_view;
+        lcdstats_status_t st = lcdstats_get_status();
+        int view = (st.view >= 0) ? st.view : self->current_view;
         if (view < 0)
             view = 0;
 
-        int next = (view + 1) % self->view_count;
-        if (lcdstats_send_view(next) == 0) {
-            self->current_view = next;
-            self->update_view_button_label();
+        int next = (view + 1) % self->known_view_count();
+        if (lcdstats_send_view(next) != 0)
+            return;
 
-            /* Confirm the daemon's active view (keeps us in sync). */
-            lcdstats_get_status_request();
-            lcdstats_status_t st = lcdstats_get_status();
-            if (st.view >= 0)
-                self->current_view = st.view;
-        }
+        /* The server is the source of truth for available screens and their
+         * names — refresh the list after each cycle click, which also
+         * confirms which view the daemon actually switched to. */
+        lcdstats_get_status_request();
+        st = lcdstats_get_status();
+        self->current_view = (st.view >= 0) ? st.view : next;
+        self->update_view_button_label();
     }
 
     /*

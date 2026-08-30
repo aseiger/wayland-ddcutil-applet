@@ -1,8 +1,10 @@
 /*
  * lcdstats.c - Client for the lcdstats display daemon
  *
- * Maintains a persistent Unix domain socket connection to
- * /tmp/lcdstats.sock using a newline-delimited JSON (JSON Lines) protocol.
+ * Maintains a persistent Unix domain socket connection to the lcdstats
+ * daemon using a newline-delimited JSON (JSON Lines) protocol.  The socket
+ * path is /tmp/lcdstats.sock by default, overridable via the
+ * LCDSTATS_SOCK_PATH environment variable (used by integration tests).
  *
  * Client -> server messages:
  *
@@ -15,11 +17,15 @@
  * Server -> client (on connect and in response to get_status):
  *
  *   {"type": "status", "brightness": 75.0, "lcd_brightness": 75.0,
- *    "volume": 50.0, "view": 0}\n
+ *    "volume": 50.0, "view": 0,
+ *    "views": ["Dashboard", "Fluid", "Repeater"]}\n
+ *
+ * The `views` array is the daemon's screen registry (source of truth for
+ * available screens and their names): name strings in view-index order.
  *
  * A background connection-manager thread keeps the link alive:
- *   - retries every 5s while the daemon is unavailable
- *   - reconnects after 2s if the link drops
+ *   - polls the link every 250 ms; a dropped link triggers an immediate
+ *     reconnect attempt, then retries every 5s while the daemon stays down
  * On every (re)connect the status JSON is parsed (all four fields) and the
  * last-sent brightness / lcd_brightness / volume values are re-sent so the
  * daemon's state is restored after a restart.
@@ -39,11 +45,28 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-#define LCDSTATS_SOCK_PATH "/tmp/lcdstats.sock"
+#define LCDSTATS_SOCK_PATH_DEFAULT "/tmp/lcdstats.sock"
+
+/*
+ * The socket path defaults to /tmp/lcdstats.sock but can be overridden with
+ * the LCDSTATS_SOCK_PATH environment variable.  Production runs use the
+ * default; integration tests point it at a private socket so they never
+ * touch the live daemon's link.
+ */
+static const char *sock_path(void)
+{
+    static const char *path = NULL;
+
+    if (!path) {
+        path = getenv("LCDSTATS_SOCK_PATH");
+        if (!path || !*path)
+            path = LCDSTATS_SOCK_PATH_DEFAULT;
+    }
+    return path;
+}
 
 /* Retry timing (milliseconds) */
 #define LCDSTATS_RETRY_UNAVAILABLE_MS 5000  /* daemon not running yet */
-#define LCDSTATS_RETRY_DISCONNECT_MS  2000  /* connection dropped      */
 #define LCDSTATS_POLL_MS              250   /* link-alive poll interval */
 
 /* ------------------------------------------------------------------ */
@@ -53,7 +76,7 @@
 static int sock_fd = -1;
 static pthread_mutex_t sock_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static lcdstats_status_t status = { -1, -1, -1, -1 };
+static lcdstats_status_t status;
 static pthread_mutex_t status_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Last values sent to the daemon (re-sent on reconnect to restore state) */
@@ -119,6 +142,81 @@ static int json_get_int(const char *json, const char *key, int defval)
     return (int)d;
 }
 
+/*
+ * Parse the "views" screen registry out of a status line into `s`:
+ *
+ *   ... "views": ["Dashboard", "Fluid", "Repeater"] ...
+ *
+ * Name position == view index.  Handles backslash-escaped characters in
+ * strings; stops at the closing bracket or LCDSTATS_MAX_VIEWS entries.
+ * If the field is absent (older daemon), s->view_count stays -1 and all
+ * names stay empty.
+ */
+static void parse_views(const char *line, lcdstats_status_t *s)
+{
+    const char *v = strstr(line, "\"views\"");
+
+    if (!v)
+        return;
+
+    v += strlen("\"views\"");
+    while (*v == ':' || *v == ' ' || *v == '\t')
+        v++;
+
+    if (*v != '[')
+        return;
+
+    s->view_count = 0;
+    v++; /* skip '[' */
+
+    for (;;) {
+        /* Skip to the next '"' (start of a name) or ']' (end of array). */
+        while (*v && *v != '"' && *v != ']')
+            v++;
+
+        if (*v == ']')
+            break;
+        if (!*v)
+            break; /* malformed — treat what we have as the list */
+
+        /* Extract one JSON string (with backslash escapes). */
+        char name[LCDSTATS_VIEW_NAME_LEN];
+        size_t n = 0;
+        v++; /* skip opening quote */
+        while (*v && *v != '"') {
+            char c = *v;
+            if (c == '\\' && v[1]) {
+                v++;
+                switch (*v) {
+                    case 'n':  c = '\n'; break;
+                    case 't':  c = '\t'; break;
+                    case 'r':  c = '\r'; break;
+                    case '"':  c = '"';  break;
+                    case '/':  c = '/';  break;
+                    case '\\': c = '\\'; break;
+                    default:   c = *v;  break; /* keep unknown escapes as-is */
+                }
+            }
+            if (n + 1 < sizeof(name))
+                name[n++] = c;
+            v++;
+        }
+        name[n] = '\0';
+
+        if (*v == '"')
+            v++; /* skip closing quote */
+
+        /* Cap at the storage limit — never report more screens than we have
+         * room for (callers index view_names[] by view position). */
+        if (s->view_count >= LCDSTATS_MAX_VIEWS)
+            break;
+
+        snprintf(s->view_names[s->view_count],
+                 LCDSTATS_VIEW_NAME_LEN, "%s", name);
+        s->view_count++;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /*  Internal helpers                                                   */
 /* ------------------------------------------------------------------ */
@@ -180,32 +278,69 @@ static int send_no_value(const char *type)
 }
 
 /*
- * Read a single newline-terminated line from the socket (non-blocking).
- * Returns 0 on success, -1 if no data or error.
- * Buffer must be at least buf_size bytes.
+ * Line reader with carry-over buffer.
+ *
+ * A status line can arrive split across several socket reads, so a partial
+ * line is kept in rline_buf until the newline arrives — data must never be
+ * consumed-and-lost.  If a line ever exceeds the carry buffer (should not
+ * happen: longest possible status << LCDSTATS_LINE_BUF_SIZE), it is dropped
+ * up to its newline so the stream stays in sync.
+ *
+ * All state is guarded by sock_mutex; recv_line() may be called from any
+ * thread.  Returns 0 with a NUL-terminated line in buf, or -1 if no complete
+ * line is available yet (pending partial data is retained for next call).
  */
+#define LCDSTATS_LINE_BUF_SIZE 2048
+
+static char   rline_buf[LCDSTATS_LINE_BUF_SIZE];
+static size_t rline_len = 0;
+static int    rline_discard = 0; /* current line is oversized — drop to '\n' */
+static int    rline_fd = -1;     /* socket generation the carry data belongs to */
+
 static int recv_line(char *buf, size_t buf_size)
 {
-    size_t offset = 0;
-
     pthread_mutex_lock(&sock_mutex);
-    while (offset < buf_size - 1) {
+    if (sock_fd < 0) {
+        pthread_mutex_unlock(&sock_mutex);
+        return -1;
+    }
+
+    /* New socket generation — any carried data is from a dead connection. */
+    if (rline_fd != sock_fd) {
+        rline_fd = sock_fd;
+        rline_len = 0;
+        rline_discard = 0;
+    }
+
+    for (;;) {
         char c;
-        ssize_t n = (sock_fd >= 0) ? recv(sock_fd, &c, 1, MSG_DONTWAIT) : -1;
+        ssize_t n = recv(sock_fd, &c, 1, MSG_DONTWAIT);
 
         if (n <= 0)
-            break; /* No more data or error */
+            break; /* no more data pending right now */
 
-        buf[offset++] = c;
+        if (c == '\n') {
+            int keep = !rline_discard;
+            size_t len = rline_len;
+            rline_len = 0;
+            rline_discard = 0;
 
-        if (c == '\n')
-            break; /* Complete line */
+            if (keep && len < buf_size - 1) {
+                memcpy(buf, rline_buf, len);
+                buf[len] = '\0';
+                pthread_mutex_unlock(&sock_mutex);
+                return 0; /* complete line */
+            }
+            continue; /* completed but oversized — dropped */
+        }
+
+        if (!rline_discard && rline_len + 1 < LCDSTATS_LINE_BUF_SIZE)
+            rline_buf[rline_len++] = c;
+        else
+            rline_discard = 1;
     }
+
     pthread_mutex_unlock(&sock_mutex);
-
-    if (offset > 0 && buf[offset - 1] == '\n')
-        return 0;
-
     return -1;
 }
 
@@ -221,10 +356,13 @@ static void parse_status(const char *line)
         return;
 
     lcdstats_status_t s;
+    memset(&s, 0, sizeof(s));
     s.brightness     = json_get_int(line, "brightness", -1);
     s.lcd_brightness = json_get_int(line, "lcd_brightness", -1);
     s.volume         = json_get_int(line, "volume", -1);
     s.view           = json_get_int(line, "view", -1);
+    s.view_count     = -1; /* no registry until the views field is parsed */
+    parse_views(line, &s);
 
     pthread_mutex_lock(&status_mutex);
     status = s;
@@ -237,7 +375,7 @@ static void parse_status(const char *line)
  */
 static void read_initial_status(void)
 {
-    char buf[512];
+    char buf[1024];
 
     /* Wait for the status line (up to ~200 ms) */
     for (int i = 0; i < 20; i++) {
@@ -285,10 +423,12 @@ static int do_connect(void)
         return -1;
     }
 
+    const char *path = sock_path();
+
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, LCDSTATS_SOCK_PATH, sizeof(addr.sun_path) - 1);
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         /* Daemon not running — silently ignore */
@@ -364,6 +504,8 @@ static int socket_alive(void)
 {
     char probe;
     ssize_t n = recv(sock_fd, &probe, 1, MSG_DONTWAIT | MSG_PEEK);
+    if (n == 0)
+        return 0;   /* orderly close by the peer — dead */
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
         return 0;   /* error (e.g. ECONNRESET) — dead */
     return 1;
@@ -481,7 +623,12 @@ void lcdstats_close(void)
     pthread_mutex_unlock(&sock_mutex);
 
     pthread_mutex_lock(&status_mutex);
-    status = (lcdstats_status_t){ -1, -1, -1, -1 };
+    memset(&status, 0, sizeof(status));
+    status.brightness     = -1;
+    status.lcd_brightness = -1;
+    status.volume         = -1;
+    status.view           = -1;
+    status.view_count     = -1;
     pthread_mutex_unlock(&status_mutex);
 
     last_brightness = last_volume = last_lcd_brightness = -1;
@@ -522,15 +669,22 @@ int lcdstats_get_status_request(void)
     if (send_no_value("get_status") != 0)
         return -1;
 
-    /* Read the response (the server sends exactly one status line).
-     * Retry briefly in case the response has not arrived yet. */
-    char buf[512];
-    for (int i = 0; i < 20; i++) {
+    /*
+     * Wait for the response line, then drain any further lines already
+     * pending (e.g. an unsolicited on-connect status that arrived late).
+     * Every line is a complete status; parsing them in arrival order means
+     * the last one — the freshest — wins in the cache.
+     */
+    char buf[1024];
+
+    for (int i = 0; i < 40; i++) { /* up to ~400 ms */
         if (recv_line(buf, sizeof(buf)) == 0) {
             parse_status(buf);
+            while (recv_line(buf, sizeof(buf)) == 0)
+                parse_status(buf); /* drain anything else pending */
             return 0;
         }
-        usleep(10000); /* 10 ms */
+        usleep(10000); /* response may not have arrived yet */
     }
 
     return -1;
