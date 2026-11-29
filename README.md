@@ -90,7 +90,8 @@ make dimap-check                   # brightness mapping: monotonicity, endpoints
 make contract-test                 # dimctl socket protocol: command words match on
                                    # both sides, and hide parks rather than exits
 make selftest                      # does the overlay cover the whole screen?
-./dimctl/selftest.sh --photometric # ... by photographing it (screen dims ~2s)
+                                   # (photographs it -- screen dims ~2s)
+./dimctl/selftest.sh --geometry-only   # quiet version, nothing visible
 ```
 
 `contract-test` exists because the applet and the overlay daemon are joined by
@@ -102,14 +103,26 @@ cross-checks the two source files, then drives a private daemon instance (own
 behaviour the applet relies on: `hide` parks the surfaces but keeps the process
 alive, and a later `level` re-shows it without paying a respawn.
 
-`selftest.sh` guards coverage of the dim region. The cheap geometry check reads
-the size the compositor configured -- but measured with `DIMCTL_OVERSCAN=0`, i.e.
-with the original top-sliver bug switched back on, it still reported the full
-1920x1080 while the first two rows stayed at ratio 1.000 (the surface was sized
-right and merely positioned below the panel's exclusive zone). So `--photometric`
-is the real guard: it captures with `grim` at full brightness and at 30%, and
-requires every row with signal to land within 15% of the median. It restores
-whatever level you had afterwards.
+`selftest.sh` guards coverage of the dim region, in three layers. The cheap
+geometry check reads the size a throwaway daemon was configured -- but measured
+with `DIMCTL_OVERSCAN=0`, i.e. with the original top-sliver bug switched back on,
+it still reported the full 1920x1080 while grim showed the first two rows at
+ratio 1.000 (the surface was sized right and merely positioned below the panel's
+exclusive zone). So it photographs reality by default: `grim` at full brightness
+and at 30%, every row with signal required within 15% of the median, previous
+level restored afterwards.
+
+The middle layer exists because of a second, dumber failure: a daemon inherits
+the environment of whatever first spawned it and then lives for days. A stray
+`DIMCTL_OVERSCAN=0` exported by a finished test session kept the top sliver at
+full brightness while the overlay count looked perfectly healthy. `status`
+therefore reports its effective overscan, and the selftest compares it with what
+the current environment implies:
+
+```
+FAIL  running daemon uses overscan 96 but the default here is 99: it inherited
+      an environment that no longer applies (kill 143218 to pick up 99)
+```
 
 The suite (`tests/test_ipc_integration.py`) drives the **real** `src/lcdstats.c`
 client — built into a small line-oriented harness — against the **real**

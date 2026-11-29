@@ -90,15 +90,27 @@ sliver again; `DIMCTL_VERBOSE=1` logs the geometry the compositor configured.
   scan out the primary plane directly instead of blending a full-screen layer
   every frame.
 
+- The daemon inherits the environment of whatever first spawned it, and it lives
+  until killed.  A `DIMCTL_OVERSCAN` exported by some test session that has long
+  since ended therefore keeps taking effect -- seen for real as a bright sliver
+  across the top with a healthy overlay count.  `status` reports the effective
+  value so this is visible without guessing:
+
+  ```
+  $ dimctl status
+  level 0.5484 overlays 1 overscan 96
+  ```
+
 ## Checking it works
 
 ```bash
-./selftest.sh                  # geometry: is the surface at least mode-sized?
-./selftest.sh --photometric    # grim captures: does every row actually dim?
+./selftest.sh                      # geometry + live daemon env + grim photometry
+                                   # (the screen visibly dims for ~2s)
+./selftest.sh --geometry-only      # quiet: no captures, nothing on screen changes
 python3 ../tests/dimctl_contract.py   # every command the plugin sends is handled
 ```
 
-The photometric run dims the screen for ~2 s and restores your previous level.
+Photometry is on by default because it is the only check that sees reality.
 Geometry alone is not sufficient: with `DIMCTL_OVERSCAN=0` it still reports a
 correct 1920x1080 while the top two rows stay at full brightness.
 

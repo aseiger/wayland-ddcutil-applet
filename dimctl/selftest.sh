@@ -8,47 +8,54 @@
 # desktop.  It was found by eye and only fixed by accident.  A compositor
 # update can bring it back, and nothing in the test suite would notice.
 #
-# Two checks:
+# Three checks:
 #
-#   geometry (default)      Start a throwaway daemon on a private runtime dir
-#                           with DIMCTL_VERBOSE=1 and read the size the
-#                           compositor actually configured.  Must be at least
-#                           the full mode, which is what the overscan trick
-#                           buys.  Nothing visible: it stays at level 1.0, i.e.
-#                           alpha 0.
+#   geometry              Start a throwaway daemon on a private runtime dir with
+#                         DIMCTL_VERBOSE=1 and read the size the compositor
+#                         actually configured.  Must be at least the full mode,
+#                         which is what the overscan trick buys.  Nothing
+#                         visible: it stays at level 1.0, i.e. alpha 0.
 #
-#                           This one is necessary but NOT sufficient.  Measured
-#                           with DIMCTL_OVERSCAN=0 (the bug turned back on):
-#                           configure still reported the full 1920x1080 -- the
-#                           surface was the right size, it just sat below the
-#                           panel's exclusive zone, leaving rows 0-16 at ratio
-#                           1.000.  Only the photometric check sees that.
+#                         Necessary but NOT sufficient.  Measured with
+#                         DIMCTL_OVERSCAN=0 (the bug turned back on): configure
+#                         still reported the full 1920x1080 -- the surface was
+#                         the right size, it just sat below the panel's
+#                         exclusive zone, leaving rows 0-16 at ratio 1.000.
 #
-#   photometric (--photometric)
-#                           Photograph the real screen with grim at full and at
-#                           30% dim, and require every row with signal to sit
-#                           near the median.  Catches anything geometry cannot
-#                           (a surface that is sized right but painted wrong, a
-#                           second layer on top).  The screen visibly dims for
-#                           about two seconds, and your previous level is put
-#                           back afterwards.
+#   live daemon env       Ask the daemon that is actually running what overscan
+#                         it is using ("status" reports it) and compare with the
+#                         default.  A daemon inherits the environment of
+#                         whatever first spawned it and then lives for days, so
+#                         a DIMCTL_OVERSCAN exported by some long-finished test
+#                         session keeps quietly dimming the wrong rectangle.
+#                         This happened for real: a bright sliver across the top
+#                         with a healthy-looking overlay count.
 #
-# Usage: dimctl/selftest.sh [--photometric] [-o OUTPUT] [-v]
+#   photometric (default) Photograph the real screen with grim at full and at
+#                         30% dim, and require every row with signal to sit near
+#                         the median.  This is the only check that sees reality:
+#                         position, painting, a second layer on top.  The screen
+#                         visibly dims for about two seconds and your previous
+#                         level is restored afterwards.  Skip it with
+#                         --geometry-only.
+#
+# Usage: dimctl/selftest.sh [--geometry-only] [-o OUTPUT] [-v]
 #
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 verbose=0
-photometric=0
+photometric=1
 output=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --photometric) photometric=1 ;;
+        --geometry-only) photometric=0 ;;
+        --photometric)   photometric=1 ;;      # still accepted, now the default
         -o)            output=$2; shift ;;
         -v|--verbose)  verbose=1 ;;
-        -h|--help)     sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help)     sed -n '2,42p' "$0"; exit 0 ;;
         *)             echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -118,7 +125,26 @@ else
 fi
 
 # --------------------------------------------------------------------------
-# 2. photometric: photograph the real screen, compare row by row
+# 2. the daemon that is actually running: what overscan did it inherit?
+# --------------------------------------------------------------------------
+
+expected_overscan=${DIMCTL_OVERSCAN:-96}
+if live=$("$DIMCTL" status 2>/dev/null); then
+    live_ovl=$(echo "$live" | grep -o 'overscan [0-9]*' | awk '{print $2}')
+    if [ -z "$live_ovl" ]; then
+        fail "running daemon does not report its overscan -- too old to self-inspect; restart it"
+    elif [ "$live_ovl" != "$expected_overscan" ]; then
+        fail "running daemon uses overscan $live_ovl but the default here is $expected_overscan: it inherited an environment that no longer applies (kill $(pgrep -x dimctl) to pick up ${expected_overscan})"
+    else
+        pass "running daemon uses overscan $live_ovl, as expected"
+    fi
+    note "live daemon: $live"
+else
+    echo "  note  no daemon running (one is spawned on demand) -- nothing to inspect"
+fi
+
+# --------------------------------------------------------------------------
+# 3. photometric: photograph the real screen, compare row by row
 # --------------------------------------------------------------------------
 
 if [ "$photometric" = 1 ]; then
@@ -218,7 +244,7 @@ PY
         fi
     fi
 else
-    echo "  note  photometric check skipped (pass --photometric to run it; screen dims ~2s)"
+    echo "  note  photometric check skipped (--geometry-only); it is the check that sees reality"
 fi
 
 echo "=================================================="

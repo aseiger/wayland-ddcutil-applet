@@ -485,8 +485,12 @@ handle_client(int cfd)
             running = 0;
             fprintf(f, "ok off\n");
         } else if (!strcmp(line, "status")) {
-            fprintf(f, "level %.4f overlays %d%s\n", level, n_ovl,
-                    hidden ? " (parked)" : "");
+            /* overscan is reported because it comes from the environment the
+             * daemon happened to inherit when it was spawned, and a daemon
+             * lives a long time: a stray DIMCTL_OVERSCAN from some old test
+             * session keeps taking effect after that session is gone. */
+            fprintf(f, "level %.4f overlays %d%s overscan %d\n", level, n_ovl,
+                    hidden ? " (parked)" : "", overscan());
         } else {
             fprintf(f, "err unknown\n");
         }

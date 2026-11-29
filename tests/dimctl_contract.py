@@ -157,9 +157,16 @@ def dynamic_check():
         r = send(sock, "level 0.999")
         check(r.startswith("ok"), f"'level' accepted ('{r}')")
         st = send(sock, "status")
-        check("overlays" in st and not st.rstrip().endswith("(parked)") and
+        check("overlays" in st and "parked" not in st and
               int(re.search(r"overlays (\d+)", st).group(1)) >= 1,
               f"level shows a surface ('{st}')")
+
+        # the selftest reads this to spot a daemon that inherited a stale
+        # DIMCTL_OVERSCAN from a long-finished shell session
+        m = re.search(r"overscan (\d+)", st)
+        want = int(os.environ.get("DIMCTL_OVERSCAN", "96"))
+        check(m is not None and int(m.group(1)) == want,
+              f"status reports its effective overscan ({want}) ('{st}')")
 
         r = send(sock, "hide")
         check("hidden" in r, f"'hide' parks the overlay ('{r}')")
