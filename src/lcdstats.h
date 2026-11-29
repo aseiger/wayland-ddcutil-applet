@@ -18,16 +18,34 @@
  *   {"type": "lcd_brightness", "value": 75}   # SPI LCD backlight 0-100
  *   {"type": "volume",         "value": 50}   # system volume 0-100
  *   {"type": "view",           "value": 0}    # switch to screen view N
+ *   {"type": "sdr",            "action": "tune", "delta_hz": 25000}
+ *                                             # step SDR center frequency (Hz, +/-)
+ *   {"type": "sdr",            "action": "freq", "hz": 910525000}
+ *                                             # set SDR center frequency absolutely
+ *   {"type": "sdr",            "action": "bandwidth",
+ *    "rate_sps": 3000000}                      # set sample rate / bandwidth (S/s;
+ *                                             # device may clamp — effective value
+ *                                             # comes back in status)
+ *   {"type": "sdr",            "action": "gain", "delta_db": -1}
+ *                                             # step SDR manual gain (dB, +/-)
+ *   {"type": "sdr",            "action": "agc", "on": true}
+ *                                             # enable/disable automatic gain
  *   {"type": "get_status"}                     # request current state
  *
  * Server -> client (on connect and in response to get_status):
  *   {"type": "status", "brightness": 75.0, "lcd_brightness": 75.0,
  *    "volume": 50.0, "view": 0,
- *    "views": ["Dashboard", "Fluid", "Repeater"]}
+ *    "views": ["Dashboard", "Fluid", "Repeater", "SDR"],
+ *    "sdr": {"center_hz": 910525000, "gain_db": 25.0,
+ *            "rate_sps": 2000000, "agc": false}}
  *
  * The `views` field is the daemon's screen registry (the source of truth
  * for available screens and their names): a JSON array of name strings in
  * view-index order.  Clients should not hardcode their own list.
+ *
+ * The optional `sdr` object carries the SDR waterfall's tuning state
+ * (center frequency Hz + manual gain dB); it is null until the daemon has
+ * reported it (older daemons omit the field entirely).
  */
 
 #ifndef LCDSTATS_H
@@ -56,6 +74,11 @@ typedef struct {
     char view_names[LCDSTATS_MAX_VIEWS][LCDSTATS_VIEW_NAME_LEN];
                           /* screen names, position == view index;
                              empty string if not provided          */
+    int has_sdr;         /* 1 if the last status carried an "sdr" state object */
+    double sdr_center_hz;/* SDR center frequency (Hz), valid if has_sdr */
+    float  sdr_gain_db;  /* SDR manual gain (dB),      valid if has_sdr */
+    long   sdr_rate_sps; /* SDR sample rate / bandwidth (S/s), valid if has_sdr */
+    int    sdr_agc;      /* SDR AGC enabled (0/1),     valid if has_sdr */
 } lcdstats_status_t;
 
 /*
@@ -105,6 +128,43 @@ int lcdstats_send_volume(int value);
  * Returns 0 on success, -1 on error.
  */
 int lcdstats_send_view(int value);
+
+/*
+ * Step the SDR waterfall's center frequency by delta_hz (signed; positive
+ * tunes up).  The daemon applies it live while the SDR view is active and
+ * remembers it for the next dongle open otherwise.
+ * Reconnects automatically if the link is down.
+ * Returns 0 on success, -1 on error.
+ */
+int lcdstats_send_sdr_tune(long delta_hz);
+
+/*
+ * Step the SDR waterfall's manual gain by delta_db (signed; positive raises
+ * it).  Same semantics as lcdstats_send_sdr_tune().
+ * Returns 0 on success, -1 on error.
+ */
+int lcdstats_send_sdr_gain(double delta_db);
+
+/*
+ * Set the SDR waterfall's center frequency absolutely (Hz).
+ * Returns 0 on success, -1 on error.
+ */
+int lcdstats_send_sdr_set_freq(long hz);
+
+/*
+ * Set the SDR waterfall's sample rate / bandwidth (samples per second; the
+ * visible span is +/-rate/2 around center).  The daemon clamps it to the
+ * dongle's range — the effective value comes back in status.
+ * Returns 0 on success, -1 on error.
+ */
+int lcdstats_send_sdr_set_bandwidth(long rate_sps);
+
+/*
+ * Enable (on=1) or disable (on=0) automatic gain control.  While AGC is on,
+ * the manual gain controls are ignored by the tuner.
+ * Returns 0 on success, -1 on error.
+ */
+int lcdstats_send_sdr_agc(int on);
 
 /*
  * Request the daemon's current state.  The response is parsed and becomes

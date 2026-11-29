@@ -12,16 +12,29 @@
  *   {"type": "lcd_brightness", "value": 75}\n   # SPI LCD backlight 0-100
  *   {"type": "volume",         "value": 50}\n   # system volume 0-100
  *   {"type": "view",           "value": 0}\n    # switch to screen view N
+ *   {"type": "sdr",            "action": "tune",
+ *    "delta_hz": 25000}\n                          # step SDR center frequency (Hz, +/-)
+ *   {"type": "sdr",            "action": "freq",
+ *    "hz": 910525000}\n                             # set SDR center frequency absolutely
+ *   {"type": "sdr",            "action": "bandwidth",
+ *    "rate_sps": 3000000}\n                          # set sample rate / bandwidth (S/s)
+ *   {"type": "sdr",            "action": "gain",
+ *    "delta_db": -1}\n                             # step SDR manual gain (dB, +/-)
+ *   {"type": "sdr",            "action": "agc", "on": true}\n
+ *                                             # enable/disable automatic gain
  *   {"type": "get_status"}\n                     # request current state
  *
  * Server -> client (on connect and in response to get_status):
  *
  *   {"type": "status", "brightness": 75.0, "lcd_brightness": 75.0,
  *    "volume": 50.0, "view": 0,
- *    "views": ["Dashboard", "Fluid", "Repeater"]}\n
+ *    "views": ["Dashboard", "Fluid", "Repeater", "SDR"],
+ *    "sdr": {"center_hz": 910525000, "gain_db": 25.0}}\n
  *
  * The `views` array is the daemon's screen registry (source of truth for
  * available screens and their names): name strings in view-index order.
+ * The optional `sdr` object carries the SDR waterfall tuning state; it is
+ * null until the daemon has reported it, and absent on older daemons.
  *
  * A background connection-manager thread keeps the link alive:
  *   - polls the link every 250 ms; a dropped link triggers an immediate
@@ -143,6 +156,54 @@ static int json_get_int(const char *json, const char *key, int defval)
 }
 
 /*
+ * Like json_get_int() but keeps the full double range — needed for values
+ * beyond 32-bit integers (e.g. center frequencies in Hz).
+ */
+static double json_get_double(const char *json, const char *key, double defval)
+{
+    char search[64];
+    snprintf(search, sizeof(search), "\"%s\"", key);
+
+    const char *pos = strstr(json, search);
+    if (!pos)
+        return defval;
+
+    pos += strlen(search);
+    while (*pos == ':' || *pos == ' ' || *pos == '\t')
+        pos++;
+
+    char *end = NULL;
+    double d = strtod(pos, &end);
+    if (end == pos)
+        return defval;   /* not a number at all */
+    return d;
+}
+
+/*
+ * Extract a boolean value for a given key ("true" / "false").
+ * Returns the value on success, or defval if the key is absent/other.
+ */
+static int json_get_bool(const char *json, const char *key, int defval)
+{
+    char search[64];
+    snprintf(search, sizeof(search), "\"%s\"", key);
+
+    const char *pos = strstr(json, search);
+    if (!pos)
+        return defval;
+
+    pos += strlen(search);
+    while (*pos == ':' || *pos == ' ' || *pos == '\t')
+        pos++;
+
+    if (strncmp(pos, "true", 4) == 0)
+        return 1;
+    if (strncmp(pos, "false", 5) == 0)
+        return 0;
+    return defval;
+}
+
+/*
  * Parse the "views" screen registry out of a status line into `s`:
  *
  *   ... "views": ["Dashboard", "Fluid", "Repeater"] ...
@@ -215,6 +276,47 @@ static void parse_views(const char *line, lcdstats_status_t *s)
                  LCDSTATS_VIEW_NAME_LEN, "%s", name);
         s->view_count++;
     }
+}
+
+/*
+ * Parse the optional "sdr" tuning state out of a status line into `s`:
+ *
+ *   ... "sdr": {"center_hz": 910525000, "gain_db": 25.0} ...
+ *
+ * Absent or null field (older daemons / not yet reported) leaves has_sdr
+ * at 0 — the struct is zeroed before parsing, so nothing else to do.
+ */
+static void parse_sdr(const char *line, lcdstats_status_t *s)
+{
+    /* Find the "sdr" JSON KEY — a view merely NAMED "sdr" would appear in
+     * the views array first and must not be mistaken for the field. */
+    const char *p = NULL;
+    for (const char *cand = strstr(line, "\"sdr\""); cand; cand = strstr(cand + 1, "\"sdr\"")) {
+        const char *q = cand + strlen("\"sdr\"");
+        while (*q == ' ' || *q == '\t')
+            q++;
+        if (*q == ':') {
+            p = q;
+            break;
+        }
+    }
+    if (!p)
+        return;
+
+    p++;                    /* skip ':' */
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    if (*p != '{')          /* null or malformed — no state */
+        return;
+
+    s->has_sdr         = 1;
+    s->sdr_center_hz   = json_get_double(line, "center_hz", -1.0);
+    s->sdr_gain_db     = (float)json_get_double(line, "gain_db", -1.0);
+    /* Newer fields default to sensible values on older daemons: full-rate
+     * waterfall (2 MS/s is the daemon's own default) and manual gain. */
+    s->sdr_rate_sps    = (long)json_get_double(line, "rate_sps", 2000000.0);
+    s->sdr_agc         = json_get_bool(line, "agc", 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -363,6 +465,7 @@ static void parse_status(const char *line)
     s.view           = json_get_int(line, "view", -1);
     s.view_count     = -1; /* no registry until the views field is parsed */
     parse_views(line, &s);
+    parse_sdr(line, &s);
 
     pthread_mutex_lock(&status_mutex);
     status = s;
@@ -480,6 +583,33 @@ static int lcdstats_send(const char *type, int value)
         return -1;
 
     return send_value(type, value);
+}
+
+/*
+ * Send an arbitrary pre-formatted JSON line (NUL-terminated), reconnecting
+ * once on failure — same semantics as lcdstats_send().
+ */
+static int send_body(const char *body)
+{
+    size_t len = strlen(body);
+
+    if (ensure_connected() < 0)
+        return -1;
+
+    pthread_mutex_lock(&sock_mutex);
+    ssize_t n = (sock_fd >= 0) ? send(sock_fd, body, len, MSG_NOSIGNAL) : -1;
+    pthread_mutex_unlock(&sock_mutex);
+    if (n == (ssize_t)len)
+        return 0;
+
+    /* Write failed — connection stale.  Reconnect and retry. */
+    if (do_connect() < 0)
+        return -1;
+
+    pthread_mutex_lock(&sock_mutex);
+    n = (sock_fd >= 0) ? send(sock_fd, body, len, MSG_NOSIGNAL) : -1;
+    pthread_mutex_unlock(&sock_mutex);
+    return (n == (ssize_t)len) ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -629,6 +759,11 @@ void lcdstats_close(void)
     status.volume         = -1;
     status.view           = -1;
     status.view_count     = -1;
+    status.has_sdr        = 0;
+    status.sdr_center_hz  = -1.0;
+    status.sdr_gain_db    = -1.0f;
+    status.sdr_rate_sps   = 0;
+    status.sdr_agc        = 0;
     pthread_mutex_unlock(&status_mutex);
 
     last_brightness = last_volume = last_lcd_brightness = -1;
@@ -659,6 +794,52 @@ int lcdstats_send_volume(int value)
 int lcdstats_send_view(int value)
 {
     return lcdstats_send("view", value);
+}
+
+int lcdstats_send_sdr_tune(long delta_hz)
+{
+    char body[96];
+    snprintf(body, sizeof(body),
+             "{\"type\": \"sdr\", \"action\": \"tune\", \"delta_hz\": %ld}\n",
+             delta_hz);
+    return send_body(body);
+}
+
+int lcdstats_send_sdr_gain(double delta_db)
+{
+    char body[96];
+    snprintf(body, sizeof(body),
+             "{\"type\": \"sdr\", \"action\": \"gain\", \"delta_db\": %g}\n",
+             delta_db);
+    return send_body(body);
+}
+
+int lcdstats_send_sdr_set_freq(long hz)
+{
+    char body[96];
+    snprintf(body, sizeof(body),
+             "{\"type\": \"sdr\", \"action\": \"freq\", \"hz\": %ld}\n",
+             hz);
+    return send_body(body);
+}
+
+int lcdstats_send_sdr_set_bandwidth(long rate_sps)
+{
+    char body[96];
+    snprintf(body, sizeof(body),
+             "{\"type\": \"sdr\", \"action\": \"bandwidth\", \"rate_sps\": %ld}\n",
+             rate_sps);
+    return send_body(body);
+}
+
+int lcdstats_send_sdr_agc(int on)
+{
+    char body[96];
+    snprintf(body, sizeof(body),
+             "{\"type\": \"sdr\", \"action\": \"agc\", "
+              "\"on\": %s}\n",
+             on ? "true" : "false");
+    return send_body(body);
 }
 
 int lcdstats_get_status_request(void)

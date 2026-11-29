@@ -310,11 +310,13 @@ def test_connect_and_initial_status(ctx):
     ctx.start_client()
     p, views = ctx.client_status()
 
+    import display_server
     assert p["brightness"] == "-1", f"expected unset brightness, got {p}"
     assert p["lcd_brightness"] == "75", f"seeded lcd brightness not seen: {p}"
     assert p["volume"] == "-1", f"expected unset volume, got {p}"
     assert p["view"] == "0", f"expected view 0, got {p}"
-    assert views == ["Dashboard", "Fluid", "Repeater"], \
+    # the server's registry is the source of truth — compare against it
+    assert views == list(display_server.VIEWS), \
         f"views registry mismatch: {views!r}"
 
 
@@ -360,9 +362,12 @@ def test_view_cycle_follows_registry(ctx):
     ctx.server = server
     ctx.start_client()
 
-    # starting on view 0 (Dashboard), each cycle moves to the NEXT screen
-    expected_labels = ["Fluid", "Repeater", "Dashboard", "Fluid",
-                       "Repeater"]
+    # starting on view 0 (Dashboard), each cycle moves to the NEXT screen —
+    # derive the expected labels from the registry, whatever it contains.
+    # After click i (1-based) we are on view i % n.
+    n_views = len(display_server.VIEWS)
+    expected_labels = [display_server.VIEWS[i % n_views]
+                       for i in range(1, n_views + 3)]
     for i, want_label in enumerate(expected_labels):
         res = ctx.harness.cmd("cycle_view")
         p = ctx.harness.parse(res)
@@ -552,6 +557,8 @@ def test_legacy_daemon_fallback(ctx):
     p, views = ctx.client_status()
     assert p["view_count"] == "-1", f"expected no registry, got {p}"
     assert views == [], f"expected empty names, got {views!r}"
+    # legacy protocol carries no sdr state either
+    assert p.get("sdr") == "0", f"expected no sdr state, got {p}"
 
     # cycling falls back to the legacy 2-view wrap and generic labels
     for i, want_label in enumerate(("View 1", "View 0", "View 1")):
@@ -587,11 +594,12 @@ def test_multi_client_consistency(ctx):
     assert ctx.wait_server_state({"brightness": 61.0, "current_view": 2}), \
         dict(brightness=server.brightness, view=server.current_view)
 
+    import display_server
     res = ctx.harness.cmd("get_status_request")
     assert res == "ok=1", res
     p, views = ctx.client_status()
     assert p["brightness"] == "61" and p["view"] == "2", p
-    assert views == ["Dashboard", "Fluid", "Repeater"], views
+    assert views == list(display_server.VIEWS), views
 
     # back the other way: C client changes state, raw client sees it
     res = ctx.harness.cmd("send_volume 73")
@@ -622,6 +630,9 @@ def test_malformed_messages_do_not_kill_server(ctx):
         b'{"type": "brightness", "value": null}\n',    # explicit null
         b'{"type": "totally_unknown", "value": 1}\n',
         b'\x00\x01\x02 binary junk \xff\n',
+        b'{"type": "sdr", "action": 42}\n',           # wrong action type
+        b'{"type": "sdr"}\n',                          # no action at all
+        b'{"type": "sdr", "action": "tune", "delta_hz": "abc"}\n',
     ]
     for g in garbage:
         rc.sock.sendall(g)
@@ -701,6 +712,86 @@ def test_view_count_capped_at_storage_limit(ctx):
 
 
 # --------------------------------------------------------------------------
+# 11. SDR tuning state is advertised in status (daemon -> applet)
+# --------------------------------------------------------------------------
+
+def test_sdr_state_in_status(ctx):
+    server = make_server(ctx.sock_path)
+    server.start()
+    ctx.server = server
+    ctx.start_client()
+
+    # A fresh daemon has not reported SDR tuning state yet: null in the JSON,
+    # sdr=0 in the C client's cache.
+    p, _views = ctx.client_status()
+    assert p["sdr"] == "0", f"expected no sdr state yet: {p}"
+
+    rc = RawClient(ctx.sock_path)
+    ctx.raw_clients.append(rc)
+    st = rc.get_status()
+    assert st.get("sdr") is None, f"expected null sdr field: {st}"
+
+    # The daemon's render loop seeds the initial tuning state at startup.
+    server.set_sdr_state(910_525_000, 25.0, 2_000_000, False)
+
+    st = rc.get_status()
+    assert st["sdr"] == {"center_hz": 910525000.0, "gain_db": 25.0,
+                         "rate_sps": 2000000.0, "agc": False}, st
+
+    res = ctx.harness.cmd("get_status_request")
+    assert res == "ok=1", res
+    p, _views = ctx.client_status()
+    assert p["sdr"] == "1" and p["center_hz"] == "910525000" \
+        and p["gain_db"] == "25" and p["rate_sps"] == "2000000" \
+        and p["agc"] == "0", f"sdr state not parsed by C client: {p}"
+
+    # A later change (e.g. after a tuning click is applied) must propagate too.
+    server.set_sdr_state(910_550_000, 26.0, 3_200_000, True)
+    res = ctx.harness.cmd("get_status_request")
+    assert res == "ok=1", res
+    p, _views = ctx.client_status()
+    assert p["center_hz"] == "910550000" and p["gain_db"] == "26" \
+        and p["rate_sps"] == "3200000" and p["agc"] == "1", \
+        f"updated sdr state not seen: {p}"
+
+
+# --------------------------------------------------------------------------
+# 12. applet tuning clicks arrive at the render loop as queued events
+# --------------------------------------------------------------------------
+
+def test_sdr_tune_events_queued(ctx):
+    server = make_server(ctx.sock_path)
+    server.start()
+    ctx.server = server
+    ctx.start_client()
+
+    # The real C client's send path (what the tuning buttons/entries call).
+    assert ctx.harness.cmd("send_sdr_tune 25000") == "ok=1"
+    assert ctx.harness.cmd("send_sdr_gain -1") == "ok=1"
+    assert ctx.harness.cmd("send_sdr_set_freq 910750000") == "ok=1"
+    assert ctx.harness.cmd("send_sdr_set_bw 3200000") == "ok=1"
+    assert ctx.harness.cmd("send_sdr_agc 1") == "ok=1"
+
+    # The server only queues — the daemon's render loop applies them.  Poll
+    # until all five have landed (IPC is async), then drain and verify.
+    deadline = time.monotonic() + 3.0
+    while len(server._sdr_events) < 5:
+        assert time.monotonic() < deadline, \
+            f"events not queued yet: {server._sdr_events}"
+        time.sleep(0.02)
+
+    evs = server.drain_sdr_events()
+    assert [e["action"] for e in evs] == [
+        "tune", "gain", "freq", "bandwidth", "agc"], evs
+    assert float(evs[0]["delta_hz"]) == 25000.0, evs
+    assert float(evs[1]["delta_db"]) == -1.0, evs
+    assert float(evs[2]["hz"]) == 910750000.0, evs
+    assert int(float(evs[3]["rate_sps"])) == 3_200_000, evs
+    assert evs[4]["on"] is True, evs
+    assert server.drain_sdr_events() == [], "events must be consumed once"
+
+
+# --------------------------------------------------------------------------
 # Runner
 # --------------------------------------------------------------------------
 
@@ -716,6 +807,8 @@ ALL_TESTS = [
      test_malformed_messages_do_not_kill_server),
     ("escaped_view_names_roundtrip", test_escaped_view_names_roundtrip),
     ("view_count_capped_at_storage_limit", test_view_count_capped_at_storage_limit),
+    ("sdr_state_in_status", test_sdr_state_in_status),
+    ("sdr_tune_events_queued", test_sdr_tune_events_queued),
 ]
 
 

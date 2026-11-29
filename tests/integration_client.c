@@ -25,6 +25,12 @@
  *   send_lcd_brightness <v>       lcdstats_send_lcd_brightness(v)
  *   send_volume <v>               lcdstats_send_volume(v)
  *   send_view <v>                 lcdstats_send_view(v)
+ *   send_sdr_tune <hz>            lcdstats_send_sdr_tune(hz) (signed delta Hz)
+ *   send_sdr_gain <db>            lcdstats_send_sdr_gain(db) (signed delta dB,
+ *                                 decimal point accepted, e.g. -0.5)
+ *   send_sdr_set_freq <hz>        lcdstats_send_sdr_set_freq(hz) (absolute Hz)
+ *   send_sdr_set_bw <rate>        lcdstats_send_sdr_set_bandwidth(rate S/s)
+ *   send_sdr_agc <0|1>            lcdstats_send_sdr_agc(on)
  *   cycle_view                    replicate the applet's view-cycle button:
  *                                 read status, next=(view+1)%count (server
  *                                 registry, legacy fallback 2), send, then
@@ -87,8 +93,15 @@ static void print_status(void)
         off += (size_t)(snprintf(views + off, sizeof(views) - off, "%s", namebuf));
     }
 
-    printf("brightness=%d lcd_brightness=%d volume=%d view=%d view_count=%d views=%s\n",
-           st.brightness, st.lcd_brightness, st.volume, st.view, st.view_count, views);
+    if (st.has_sdr)
+        printf("brightness=%d lcd_brightness=%d volume=%d view=%d view_count=%d views=%s sdr=1 center_hz=%.0f gain_db=%.4g rate_sps=%ld agc=%d\n",
+               st.brightness, st.lcd_brightness, st.volume, st.view,
+               st.view_count, views, st.sdr_center_hz, (double)st.sdr_gain_db,
+               st.sdr_rate_sps, st.sdr_agc);
+    else
+        printf("brightness=%d lcd_brightness=%d volume=%d view=%d view_count=%d views=%s sdr=0\n",
+               st.brightness, st.lcd_brightness, st.volume, st.view,
+               st.view_count, views);
 }
 
 /*
@@ -186,6 +199,26 @@ int main(void)
 
         } else if (strncmp(line, "send_view ", 10) == 0) {
             printf("ok=%d\n", lcdstats_send_view(atoi(line + 10)) == 0 ? 1 : 0);
+
+        } else if (strncmp(line, "send_sdr_tune ", 14) == 0) {
+            printf("ok=%d\n",
+                   lcdstats_send_sdr_tune(atol(line + 14)) == 0 ? 1 : 0);
+
+        } else if (strncmp(line, "send_sdr_gain ", 14) == 0) {
+            printf("ok=%d\n",
+                   lcdstats_send_sdr_gain((double)atof(line + 14)) == 0 ? 1 : 0);
+
+        } else if (strncmp(line, "send_sdr_set_freq ", 18) == 0) {
+            printf("ok=%d\n",
+                   lcdstats_send_sdr_set_freq(atol(line + 18)) == 0 ? 1 : 0);
+
+        } else if (strncmp(line, "send_sdr_set_bw ", 16) == 0) {
+            printf("ok=%d\n",
+                   lcdstats_send_sdr_set_bandwidth(atol(line + 16)) == 0 ? 1 : 0);
+
+        } else if (strncmp(line, "send_sdr_agc ", 13) == 0) {
+            printf("ok=%d\n",
+                   lcdstats_send_sdr_agc(atoi(line + 13)) == 0 ? 1 : 0);
 
         } else if (strcmp(line, "cycle_view") == 0) {
             cycle_view();
