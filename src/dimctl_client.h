@@ -4,7 +4,7 @@
  * dimctl paints a fullscreen layer-shell surface that multiplies everything
  * under it, which is how we dim past the panel's backlight floor (the Pi 5's
  * vc4 pipeline has no GAMMA_LUT, so gamma-based dimming is not an option).
- * See ~/src/dimmer/dimctl.c.
+ * Source lives in this repo: see dimctl/README.md.
  */
 
 #ifndef DIMCTL_CLIENT_H

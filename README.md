@@ -57,6 +57,13 @@ sudo apt install build-essential pkg-config wf-panel-pi-dev libgtkmm-3.0-dev ddc
 backend (no process spawning per read/write).  Without it the applet still
 works, falling back to launching the `ddcutil` CLI as before.
 
+The extended brightness range (everything below the "panel min" mark) also
+needs the `dimctl/` daemon in this repo, which builds against Wayland:
+
+```bash
+sudo apt install libwayland-dev libwayland-bin wayland-protocols
+```
+
 ## Building
 
 ```bash
@@ -64,6 +71,14 @@ make
 ```
 
 This produces `libbar_applet.so` in the project root.
+
+```bash
+make -C dimctl            # the overlay daemon (builds into dimctl/dimctl)
+```
+
+The plugin itself does not link against it -- it talks to it over a unix socket
+and spawns it on demand -- so the panel builds without Wayland, but the dim
+region below the panel's hardware floor needs the binary installed.
 
 ## Testing
 
@@ -102,6 +117,7 @@ offline suite (`tests/test_sdr_tuning.py`, no hardware needed).
 
 ```bash
 sudo make install
+make -C dimctl install    # -> ~/.local/bin/dimctl, no sudo needed
 ```
 
 Then restart the panel:
@@ -149,14 +165,15 @@ vendor chose. Two facts about this hardware shape the design:
 - **No gamma path.** The Pi 5's vc4 display pipeline exposes no `GAMMA_LUT`
   property on any CRTC (only `VRR_ENABLED`), so `wlr-gamma-control` — what
   redshift/gammastep use — can only ever answer `failed`. labwc advertises the
-  protocol, but nothing can satisfy it. `~/src/dimmer && make probe` lists the
-  CRTC properties if you want to re-check.
+  protocol, but nothing can satisfy it. `make -C dimctl probe && ./dimctl/probe`
+  lists the CRTC properties if you want to re-check.
 - **An overlay does work.** A fullscreen layer-shell surface painted
   premultiplied black makes the compositor compute `dst*(1-a)` — an exact
   multiply of everything under it, including the panel strip. That dims past
   the backlight floor with 256 alpha steps; measured against grim captures:
   set 50% -> 0.495, 25% -> 0.266, 8% -> 0.079, 1% -> 0.015. The daemon is
-  `dimctl` (`~/src/dimmer`, installed to `~/.local/bin/dimctl`).
+  `dimctl` (**vendored in this repo as `dimctl/`**, installed to
+  `~/.local/bin/dimctl`).
 - **Covering the panel strip needs overscan.** A layer surface anchored on all
   four edges is placed inside the *usable* area, so wf-panel-pi's 28 px
   reservation left a bright sliver across the top: rows 0–27 measured 72.8
