@@ -644,9 +644,23 @@ main(int argc, char **argv)
             setsid();
             int d = open("/dev/null", O_RDWR);
             if (d >= 0) { dup2(d, 0); dup2(d, 1); dup2(d, 2); }
-            execl("/proc/self/exe", "dimctl", "--daemon",
-                  want_output[0] ? "-o" : NULL,
-                  want_output[0] ? want_output : NULL, (char *)NULL);
+
+            /* exec the *resolved* binary path, not /proc/self/exe: comm (what
+             * pgrep/pkill -x match) is taken from the executed path's last
+             * component, so execing "/proc/self/exe" leaves the daemon looking
+             * like a process called "exe" and invisible to `pkill -x dimctl`. */
+            char exe[4096];
+            ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+            if (n > 0) {
+                exe[n] = '\0';
+                execl(exe, "dimctl", "--daemon",
+                      want_output[0] ? "-o" : NULL,
+                      want_output[0] ? want_output : NULL, (char *)NULL);
+            } else {
+                execl("/proc/self/exe", "dimctl", "--daemon",
+                      want_output[0] ? "-o" : NULL,
+                      want_output[0] ? want_output : NULL, (char *)NULL);
+            }
             _exit(127);
         }
         for (int i = 0; i < 100; i++) {
