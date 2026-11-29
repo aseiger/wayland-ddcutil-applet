@@ -32,14 +32,15 @@ LDFLAGS     += -shared -pthread $(GTK_LIBS)
 
 # Sources -----------------------------------------------------------------
 CXX_SRC = src/bar_applet.cpp
-C_SRC   = src/ddc.c src/brightness.c src/volume.c src/lcdstats.c
+C_SRC   = src/ddc.c src/brightness.c src/volume.c src/lcdstats.c \
+          src/dimap.c src/dimctl_client.c
 OBJS    = $(CXX_SRC:.cpp=.o) $(C_SRC:.c=.o)
 TARGET  = lib$(PLUGIN_NAME).so
 
 # Rules -------------------------------------------------------------------
 # NOTE: `all` must stay the first target in this file — it is make's default
 # goal.  (integration-test lives below for exactly that reason.)
-.PHONY: all clean install uninstall integration-test ddc-selftest
+.PHONY: all clean install uninstall integration-test ddc-selftest dimap-check
 
 all: $(TARGET)
 
@@ -48,6 +49,12 @@ all: $(TARGET)
 IPC_TEST_FILTER ?=
 integration-test:
 	python3 tests/test_ipc_integration.py $(IPC_TEST_FILTER)
+
+# Brightness mapping sanity: monotonicity, endpoints, pos<->(DDC,overlay) round trip.
+dimap-check:
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -o build/dimap_check tests/dimap_check.c src/dimap.c -lm
+	@build/dimap_check
 
 # Exercise the libddcutil backend against the real monitor (read VCP 0x10 /
 # 0x62, write+verify brightness, restore).  Needs libddcutil at build time.
