@@ -90,6 +90,18 @@ sliver again; `DIMCTL_VERBOSE=1` logs the geometry the compositor configured.
   scan out the primary plane directly instead of blending a full-screen layer
   every frame.
 
+## Checking it works
+
+```bash
+./selftest.sh                  # geometry: is the surface at least mode-sized?
+./selftest.sh --photometric    # grim captures: does every row actually dim?
+python3 ../tests/dimctl_contract.py   # every command the plugin sends is handled
+```
+
+The photometric run dims the screen for ~2 s and restores your previous level.
+Geometry alone is not sufficient: with `DIMCTL_OVERSCAN=0` it still reports a
+correct 1920x1080 while the top two rows stay at full brightness.
+
 ## Files
 
 - `dimctl.c` — the overlay daemon + CLI (layer-shell, wl_shm, control socket)

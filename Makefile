@@ -40,7 +40,7 @@ TARGET  = lib$(PLUGIN_NAME).so
 # Rules -------------------------------------------------------------------
 # NOTE: `all` must stay the first target in this file — it is make's default
 # goal.  (integration-test lives below for exactly that reason.)
-.PHONY: all clean install uninstall integration-test ddc-selftest dimap-check
+.PHONY: all clean install uninstall integration-test ddc-selftest dimap-check contract-test selftest
 
 all: $(TARGET)
 
@@ -55,6 +55,16 @@ dimap-check:
 	@mkdir -p build
 	$(CC) -O2 -Wall -Wextra -o build/dimap_check tests/dimap_check.c src/dimap.c -lm
 	@build/dimap_check
+
+# Pin the dimctl socket protocol: command words must match on both sides, and
+# hide must park (not exit) so re-entering the dim range costs ~12ms not ~250ms.
+contract-test:
+	@python3 tests/dimctl_contract.py
+
+# Does the overlay really cover the screen?  Add --photometric to photograph it
+# (dims the screen ~2s):  ./dimctl/selftest.sh --photometric
+selftest:
+	@./dimctl/selftest.sh
 
 # Exercise the libddcutil backend against the real monitor (read VCP 0x10 /
 # 0x62, write+verify brightness, restore).  Needs libddcutil at build time.
@@ -86,6 +96,15 @@ install: $(TARGET)
 	@echo "Installed to $(DESTDIR)$(PLUGIN_DIR)/$(TARGET)"
 	@echo "Add 'bar_applet' to your panel config, then restart:"
 	@echo "  killall wf-panel-pi; wf-panel-pi &"
+	@home=$$HOME; [ -n "$$SUDO_USER" ] && [ -d "/home/$$SUDO_USER" ] && home=/home/$$SUDO_USER; \
+	 if command -v dimctl >/dev/null 2>&1 || [ -x "$$home/.local/bin/dimctl" ]; then :; else \
+	   echo ""; \
+	   echo "WARNING: no 'dimctl' daemon found for $$home."; \
+	   echo "         The brightness bar will stop at the panel's DDC floor (~25%)"; \
+	   echo "         and dimming below it silently does nothing. It needs no sudo:"; \
+	   echo ""; \
+	   echo "           make -C dimctl install"; \
+	 fi
 
 uninstall:
 	rm -f $(DESTDIR)$(PLUGIN_DIR)/$(TARGET)

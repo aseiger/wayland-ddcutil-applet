@@ -87,7 +87,29 @@ make integration-test              # full IPC suite (real C client <-> real serv
 IPC_TEST_FILTER=reconnect make integration-test   # run one test by name fragment
 make dimap-check                   # brightness mapping: monotonicity, endpoints,
                                    # pos <-> (DDC, overlay) round trip
+make contract-test                 # dimctl socket protocol: command words match on
+                                   # both sides, and hide parks rather than exits
+make selftest                      # does the overlay cover the whole screen?
+./dimctl/selftest.sh --photometric # ... by photographing it (screen dims ~2s)
 ```
+
+`contract-test` exists because the applet and the overlay daemon are joined by
+four bare strings over a socket (`level`, `hide`, `off`, `status`). Nothing
+links those words, so renaming one on either side used to fail *silently*: the
+brightness bar keeps moving and only the range below the panel's floor dies. It
+cross-checks the two source files, then drives a private daemon instance (own
+`XDG_RUNTIME_DIR`, near-transparent level, so nothing visibly dims) to pin the
+behaviour the applet relies on: `hide` parks the surfaces but keeps the process
+alive, and a later `level` re-shows it without paying a respawn.
+
+`selftest.sh` guards coverage of the dim region. The cheap geometry check reads
+the size the compositor configured -- but measured with `DIMCTL_OVERSCAN=0`, i.e.
+with the original top-sliver bug switched back on, it still reported the full
+1920x1080 while the first two rows stayed at ratio 1.000 (the surface was sized
+right and merely positioned below the panel's exclusive zone). So `--photometric`
+is the real guard: it captures with `grim` at full brightness and at 30%, and
+requires every row with signal to land within 15% of the median. It restores
+whatever level you had afterwards.
 
 The suite (`tests/test_ipc_integration.py`) drives the **real** `src/lcdstats.c`
 client — built into a small line-oriented harness — against the **real**
